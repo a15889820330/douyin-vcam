@@ -913,6 +913,7 @@ static NSString *VCamSymbolScanReport(void)
 }
 
 static NSString *VCamRuntimeLogReport(void);
+static NSString *VCamSafeAudioReport(void);
 
 static NSString *VCamAudioReport(void)
 {
@@ -2396,48 +2397,27 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 
 - (void)showAudioReport
 {
-    NSString *text = VCamAudioReport();
-    [[UIPasteboard generalPasteboard] setString:text];
-    NSLog(@"[vcam] 音频诊断已复制到剪贴板");
+    // 诊断报告要扫描类/符号，不能在主线程同步做，也不能把全类扫描塞进面板，
+    // 否则抖音里点一下就可能闪退。这里只生成精简日志，后台跑，结果复制到剪贴板。
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            NSString *text = VCamSafeAudioReport();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (text.length) {
+                    [[UIPasteboard generalPasteboard] setString:text];
+                    NSLog(@"[vcam] 精简音频诊断已复制到剪贴板，%lu 字", (unsigned long)text.length);
+                }
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *root = self->_window.rootViewController;
-        if (!root) return;
-
-        UIViewController *vc = [UIViewController new];
-        vc.view.backgroundColor = VCamCard();
-        CGFloat W = self->_window.bounds.size.width;
-        CGFloat H = self->_window.bounds.size.height;
-
-        UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(0, 88, W, H - 88)];
-        tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        tv.text = text;
-        tv.editable = NO;
-        tv.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
-        tv.textColor = VCamInk();
-        tv.backgroundColor = VCamCard();
-        [vc.view addSubview:tv];
-
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 48, W - 100, 24)];
-        title.text = @"音频路径诊断（已复制到剪贴板）";
-        title.font = [UIFont boldSystemFontOfSize:13];
-        title.textColor = VCamInk();
-        title.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [vc.view addSubview:title];
-
-        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-        close.frame = CGRectMake(W - 76, 44, 60, 32);
-        close.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-        close.backgroundColor = VCamAccent();
-        close.layer.cornerRadius = 8;
-        [close setTitle:@"关闭" forState:UIControlStateNormal];
-        [close setTitleColor:VCamInk() forState:UIControlStateNormal];
-        close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-        [close addTarget:self action:@selector(dismissReport) forControlEvents:UIControlEventTouchUpInside];
-        [vc.view addSubview:close];
-
-        vc.modalPresentationStyle = UIModalPresentationFullScreen;
-        [root presentViewController:vc animated:YES completion:nil];
+                UIViewController *root = self->_window.rootViewController;
+                if (!root) return;
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"音频诊断"
+                    message:(text.length ? [NSString stringWithFormat:@"已复制 %lu 字到剪贴板，直接粘贴发送即可。", (unsigned long)text.length]
+                                         : @"生成失败，请重试。")
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [root presentViewController:alert animated:YES completion:nil];
+            });
+        }
     });
 }
 
@@ -2978,6 +2958,52 @@ static NSString *VCamRuntimeLogReport(void)
      gSymbolNameHits, gSymbolRealFound ? @"已拿到" : @"未拿到"];
     [out appendString:@"\n--- 最近 40 行日志 ---\n"];
     [out appendString:VCamLogTail(40)];
+    return out;
+}
+
+// 精简诊断：只读，不做全类扫描/符号扫描，避免在抖音里点日志就闪退
+static NSString *VCamSafeAudioReport(void)
+{
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:@"== 音频诊断（精简版）==\n"];
+
+    VCamAudio *audio = [VCamAudio shared];
+    [out appendFormat:@"内录开关: %@\n", gInjectEnabled ? @"开" : @"关"];
+    [out appendFormat:@"上层采集对象: %@\n", audio.targetAvailable ? @"已捕获" : @"未捕获（未适配本App）"];
+    [out appendFormat:@"已推送音频块: %lu\n", (unsigned long)audio.pushedChunks];
+    [out appendFormat:@"静音方式: %@\n", audio.muteMode ?: @"未知"];
+    [out appendFormat:@"底层实验开关: %@\n",
+     [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_au_hook"] ? @"开" : @"关"];
+    [out appendFormat:@"底层渲染回调/填充: %d / %d\n", gRenderCalls, gRenderFills];
+    [out appendFormat:@"符号扫描命中: %d，真实地址: %@\n",
+     gSymbolNameHits, gSymbolRealFound ? @"已拿到" : @"未拿到"];
+
+    [out appendString:@"\n== 运行时音频调用记录 ==\n"];
+    @synchronized (gAudioTrace) {
+        if (gAudioTrace.count == 0) [out appendString:@"（无记录）\n"];
+        for (NSString *line in gAudioTrace) [out appendString:line], [out appendString:@"\n"];
+    }
+
+    [out appendString:@"\n== 最近 80 行日志 ==\n"];
+    [out appendString:VCamLogTail(80)];
+
+    [out appendString:@"\n== 关键类方法 ==\n"];
+    [out appendString:VCamDumpClassMethods(@"LiveStreamAudioCapture")];
+    [out appendString:VCamDumpClassMethods(@"IESLiveAudioCapturerImp")];
+
+    [out appendString:@"\n== 关键入口签名 ==\n"];
+    NSArray *sels = @[
+        @"startAudioCapture",
+        @"aweprivavcy_audio_startAudioCapture",
+        @"aweprivacy_audio_startAudioCapture",
+        @"stopAudioCapture",
+        @"aweprivavcy_audio_stopAudioCapture",
+        @"enableAudioPushStream:",
+        @"pushAudioBuffer:andDataLen:sampleRate:channels:andBitsPerSample:timestamp:",
+        @"setAudioMute:reason:",
+    ];
+    [out appendString:VCamDumpSignatures(@"LiveStreamAudioCapture", sels)];
+    [out appendString:VCamDumpSignatures(@"IESLiveAudioCapturerImp", sels)];
     return out;
 }
 
