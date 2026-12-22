@@ -39,6 +39,12 @@ static const BOOL kShowAlerts = NO;
 // 是否显示逐帧诊断（排查 hook 时临时打开）
 static const BOOL kShowDiag = NO;
 
+// 视频参数的内存缓存：面板改动时同步更新，避免在采集回调里每帧读 NSUserDefaults
+static volatile int gVideoEnabled = 1;
+static volatile int gVideoRotation = 0;
+static volatile int gVideoFill = 0;
+static volatile int gVideoMirror = 0;
+
 // 电脑 PCM 缓冲：网络线程写，音频实时线程读（纯 C，不涉及 Objective-C）
 #define VCAM_PCM_MAX_FRAMES 48000
 static int16_t gPCM[VCAM_PCM_MAX_FRAMES * 2];
@@ -182,7 +188,12 @@ static int VCamReadFull(int fd, void *buf, size_t len)
 @property (atomic, copy) NSString *diagReason;
 @property (atomic, copy) NSString *lastReason;
 @property (atomic, assign) int currentFD;
+@property (atomic, assign) NSUInteger generation;
+// JPEG 解码缓存：只有 latestJPEG 换新时才重新解码，避免采集帧率高于电脑帧率时反复解同一张图
+@property (nonatomic, strong) NSData *cachedJPEG;
+@property (nonatomic, strong) CIImage *cachedImage;
 - (void)restart;
+- (void)connectLoopWithGeneration:(NSNumber *)generation;
 + (instancetype)shared;
 - (void)start;
 - (void)stop;
@@ -214,7 +225,11 @@ static int VCamReadFull(int fd, void *buf, size_t len)
 {
     if (self.running) return;
     self.running = YES;
-    [NSThread detachNewThreadSelector:@selector(connectLoop) toTarget:self withObject:nil];
+    NSUInteger generation = self.generation + 1;
+    self.generation = generation;
+    [NSThread detachNewThreadSelector:@selector(connectLoopWithGeneration:)
+                             toTarget:self
+                           withObject:@(generation)];
 }
 
 - (void)stop
@@ -235,14 +250,16 @@ static int VCamReadFull(int fd, void *buf, size_t len)
     });
 }
 
-- (void)connectLoop
+- (void)connectLoopWithGeneration:(NSNumber *)generationObj
 {
-    @autoreleasepool {
-        BOOL reportedConnect = NO;
-        BOOL reportedFail = NO;
-        NSString *host = VCamHost();
+    NSUInteger myGeneration = generationObj.unsignedIntegerValue;
+    BOOL reportedConnect = NO;
+    BOOL reportedFail = NO;
 
-        while (self.running) {
+    while (self.running && self.generation == myGeneration) {
+        @autoreleasepool {
+            // 每次连接尝试都重新读 host：面板改 IP 后不需要再开第二个线程
+            NSString *host = VCamHost();
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             if (fd < 0) {
                 [NSThread sleepForTimeInterval:2.0];
@@ -263,6 +280,10 @@ static int VCamReadFull(int fd, void *buf, size_t len)
             addr.sin_addr.s_addr = inet_addr([host UTF8String]);
 
             if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                if (!self.running || self.generation != myGeneration) {
+                    close(fd);
+                    continue;
+                }
                 self.currentFD = fd;
                 if (!reportedConnect) {
                     reportedConnect = YES;
@@ -270,31 +291,34 @@ static int VCamReadFull(int fd, void *buf, size_t len)
                     VCamShowAlert([NSString stringWithFormat:@"已连上电脑 %@:%d，开始接收画面", host, kFramePort],
                                   YES);
                 }
-                while (self.running) {
-                    uint32_t lenBE = 0;
-                    int rr = VCamReadFull(fd, &lenBE, sizeof(lenBE));
-                    if (rr == -2) continue;            // 暂时没数据（正常，OBS 还没推流）
-                    if (rr != 1) {
-                        NSLog(@"[vcam] 视频通道断开 r=%d errno=%d", rr, rr < 0 ? -rr : 0);
-                        self.lastReason = [NSString stringWithFormat:@"视频通道断开（%d）", rr < 0 ? -rr : rr];
-                        break;
-                    }
-                    uint32_t len = ntohl(lenBE);
-                    if (len == 0 || len > 8 * 1024 * 1024) break;
+                while (self.running && self.generation == myGeneration) {
+                    // 每帧一个 pool：帧缓冲在循环里创建，不能把 pool 放在整个长连接外面
+                    @autoreleasepool {
+                        uint32_t lenBE = 0;
+                        int rr = VCamReadFull(fd, &lenBE, sizeof(lenBE));
+                        if (rr == -2) continue;            // 暂时没数据（正常，OBS 还没推流）
+                        if (rr != 1) {
+                            NSLog(@"[vcam] 视频通道断开 r=%d errno=%d", rr, rr < 0 ? -rr : 0);
+                            self.lastReason = [NSString stringWithFormat:@"视频通道断开（%d）", rr < 0 ? -rr : rr];
+                            break;
+                        }
+                        uint32_t len = ntohl(lenBE);
+                        if (len == 0 || len > 8 * 1024 * 1024) break;
 
-                    NSMutableData *data = [NSMutableData dataWithLength:len];
-                    if (VCamReadFull(fd, data.mutableBytes, len) != 1) break;
+                        NSMutableData *data = [[NSMutableData alloc] initWithLength:len];
+                        if (VCamReadFull(fd, data.mutableBytes, len) != 1) break;
 
-                    self.latestJPEG = data;
-                    self.latestAt = [NSDate timeIntervalSinceReferenceDate];
-                    self.frameCount += 1;
+                        self.latestJPEG = data;
+                        self.latestAt = [NSDate timeIntervalSinceReferenceDate];
+                        self.frameCount += 1;
 
-                    if (self.frameCount == 1) {
-                        NSLog(@"[vcam] 收到第一帧 %u 字节", len);
+                        if (self.frameCount == 1) {
+                            NSLog(@"[vcam] 收到第一帧 %u 字节", len);
+                        }
                     }
                 }
                 reportedConnect = NO;
-            } else if (!reportedFail) {
+            } else if (!reportedFail && self.running && self.generation == myGeneration) {
                 reportedFail = YES;
                 VCamShowAlert([NSString stringWithFormat:
                                   @"连不上电脑 %@:%d\n\n检查：\n1. 电脑端程序是否在运行\n2. 手机「设置 → 抖音 → 本地网络」是否打开\n3. 手机和电脑是否同一个 Wi-Fi",
@@ -302,9 +326,11 @@ static int VCamReadFull(int fd, void *buf, size_t len)
                               YES);
             }
 
-            self.currentFD = -1;
+            if (self.currentFD == fd) self.currentFD = -1;
             close(fd);
-            if (self.running) [NSThread sleepForTimeInterval:2.0];
+        }
+        if (self.running && self.generation == myGeneration) {
+            [NSThread sleepForTimeInterval:2.0];
         }
     }
 }
@@ -344,6 +370,47 @@ static void VCamReportDiag(NSString *key, NSString *reason, NSData *jpeg, NSTime
 
 #pragma mark - 原地写入像素（推荐路径）
 
+// 老代码每来一帧采集数据就把 latestJPEG 重新解一次；电脑帧率低于相机时，
+// 同一张 JPEG 会被解很多次。按“JPEG 对象身份”缓存解码结果。
+- (CIImage *)cachedImageForJPEG:(NSData *)jpeg
+{
+    @synchronized (self) {
+        if (self.cachedJPEG == jpeg) {
+            if (!self.cachedImage) self.lastReason = @"JPEG 解码失败";
+            return self.cachedImage;
+        }
+
+        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
+        if (!source) {
+            self.lastReason = @"JPEG 读取失败";
+            self.cachedJPEG = jpeg;
+            self.cachedImage = nil;
+            return nil;
+        }
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+        CFRelease(source);
+        if (!image) {
+            self.lastReason = @"JPEG 解码失败";
+            self.cachedJPEG = jpeg;
+            self.cachedImage = nil;
+            return nil;
+        }
+
+        CIImage *ciImage = [CIImage imageWithCGImage:image];
+        CGImageRelease(image);
+        if (!ciImage) {
+            self.lastReason = @"CIImage 创建失败";
+            self.cachedJPEG = jpeg;
+            self.cachedImage = nil;
+            return nil;
+        }
+
+        self.cachedJPEG = jpeg;
+        self.cachedImage = ciImage;
+        return ciImage;
+    }
+}
+
 - (BOOL)overwriteFrameBuffer:(CVPixelBufferRef)pixelBuffer
 {
     self.lastReason = nil;
@@ -365,8 +432,7 @@ static void VCamReportDiag(NSString *key, NSString *reason, NSData *jpeg, NSTime
         return NO;
     }
 
-    id enabledObj = [[NSUserDefaults standardUserDefaults] objectForKey:@"vcam_enabled"];
-    if (enabledObj && ![enabledObj boolValue]) {
+    if (!gVideoEnabled) {
         self.lastReason = @"已手动关闭";
         return NO;
     }
@@ -378,28 +444,11 @@ static void VCamReportDiag(NSString *key, NSString *reason, NSData *jpeg, NSTime
         return NO;
     }
 
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)jpeg, NULL);
-    if (!source) {
-        self.lastReason = @"JPEG 读取失败";
-        return NO;
-    }
-    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
-    CFRelease(source);
-    if (!image) {
-        self.lastReason = @"JPEG 解码失败";
-        return NO;
-    }
-
-    CIImage *ciImage = [CIImage imageWithCGImage:image];
-    CGImageRelease(image);
-    if (!ciImage) {
-        self.lastReason = @"CIImage 创建失败";
-        return NO;
-    }
+    CIImage *ciImage = [self cachedImageForJPEG:jpeg];
+    if (!ciImage) return NO;
 
     // 面板上的 ↺ / ↻ 旋转（每按一次 90°）
-    NSInteger rotation = [[NSUserDefaults standardUserDefaults] integerForKey:@"vcam_rotation"];
-    rotation = ((rotation % 360) + 360) % 360;
+    NSInteger rotation = gVideoRotation;
     if (rotation != 0) {
         CGAffineTransform rot = CGAffineTransformMakeRotation((CGFloat)rotation * (CGFloat)M_PI / 180.0);
         CIImage *rotated = [ciImage imageByApplyingTransform:rot];
@@ -416,8 +465,8 @@ static void VCamReportDiag(NSString *key, NSString *reason, NSData *jpeg, NSTime
         self.lastReason = @"电脑画面尺寸异常";
         return NO;
     }
-    BOOL fill = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_fill"];
-    BOOL mirror = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_mirror"];
+    BOOL fill = gVideoFill != 0;
+    BOOL mirror = gVideoMirror != 0;
     CGFloat scale = fill ? MAX((CGFloat)dstW / srcW, (CGFloat)dstH / srcH)
                          : MIN((CGFloat)dstW / srcW, (CGFloat)dstH / srcH);
     CGFloat dx = ((CGFloat)dstW - srcW * scale) / 2.0;
@@ -509,16 +558,19 @@ static void VCamReportDiag(NSString *key, NSString *reason, NSData *jpeg, NSTime
         return NULL;
     }
 
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     @try {
         [self.ciContext render:scaled
               toCVPixelBuffer:pixelBuffer
                       bounds:CGRectMake(0, 0, dims.width, dims.height)
-                  colorSpace:CGColorSpaceCreateDeviceRGB()];
+                  colorSpace:colorSpace];
     } @catch (NSException *e) {
+        if (colorSpace) CGColorSpaceRelease(colorSpace);
         self.lastReason = [NSString stringWithFormat:@"渲染异常：%@", e.reason];
         CVPixelBufferRelease(pixelBuffer);
         return NULL;
     }
+    if (colorSpace) CGColorSpaceRelease(colorSpace);
 
     // 沿用原帧的时间戳，避免下游因为 PTS 跳变而崩
     CMSampleTimingInfo timing = {
@@ -1401,7 +1453,32 @@ static void VCamInstallKuaishouHooks(void)
 }
 
 // 抖音直播的音频采集对象（LiveStreamAudioCapture），在 startAudioCapture 时记下来
-static void *gLiveAudioCapture = NULL;
+static __weak id gLiveAudioCapture = nil;
+
+// 在对象的实例变量里找一个响应指定 selector 的对象（属性名不固定时兜底）
+static id VCamFindIvarRespondingTo(id obj, SEL sel)
+{
+    if (!obj || !sel) return nil;
+    for (Class cls = object_getClass(obj); cls && cls != [NSObject class]; cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') continue;
+            @try {
+                id v = object_getIvar(obj, ivars[i]);
+                if (v && [v respondsToSelector:sel]) {
+                    free(ivars);
+                    return v;
+                }
+            } @catch (NSException *e) {
+                // 个别 ivar 读取失败就跳过
+            }
+        }
+        free(ivars);
+    }
+    return nil;
+}
 
 // 找到音频设备模块（BAudioKitObjcAudioDeviceModule）——它管物理麦克风，静音它不会影响推送流
 static id VCamFindAudioDeviceModule(id stream)
@@ -1419,6 +1496,8 @@ static id VCamFindAudioDeviceModule(id stream)
                 // 该属性不存在，试下一个
             }
         }
+        id ivarMatch = VCamFindIvarRespondingTo(stream, volSel);
+        if (ivarMatch) return ivarMatch;
     }
 
     Class admClass = objc_getClass("BAudioKitObjcAudioDeviceModule");
@@ -1439,7 +1518,7 @@ static id VCamFindAudioDeviceModule(id stream)
 }
 
 // 麦克风采集器（IESLiveAudioCapturerImp）实例，用它自己的静音接口只掐麦克风
-static void *gAudioCapturer = NULL;
+static __weak id gAudioCapturer = nil;
 
 // 调用「数字 + 字符串」两个参数的方法（如 setAudioMute:reason:）
 static BOOL VCamCallNumberString(id target, NSString *selectorName, double number, NSString *text)
@@ -1513,6 +1592,8 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
 + (instancetype)shared;
 - (void)start;
 - (void)stop;
+- (void)restart;
+- (void)captureStopped:(id)target;
 - (BOOL)isEnabled;
 - (void)setEnabled:(BOOL)enabled;
 - (BOOL)micMuteEnabled;
@@ -1532,8 +1613,15 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     int _fd;
     unsigned long long _samples;
     NSUInteger _chunks;
+    volatile NSUInteger _generation;
     BOOL _pushStreamEnabled;
     NSString *_muteMode;
+    // 记录“当前推流开关是对哪个采集对象打开的”：抖音重建采集对象后必须重新 enable
+    __weak id _pushStreamTarget;
+    // 音频推送的 NSInvocation 复用，避免每个 20ms 音频块都新建一套
+    NSInvocation *_pushInvocation;
+    __weak id _pushInvocationTarget;
+    SEL _pushSelector;
 }
 
 + (instancetype)shared
@@ -1556,10 +1644,11 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     [[NSUserDefaults standardUserDefaults] synchronize];
     gInjectEnabled = enabled ? 1 : 0;
     NSLog(@"[vcam] 声音内录 -> %@", enabled ? @"开" : @"关");
+    if (enabled) [self enablePushStreamIfNeeded];
     [self applyMicMute];
 }
 
-// 内录时不要让麦克风把环境声混进来：把输入流静音/音量归零
+// 内录时不要让麦克风把环境声混进来：优先用设备级/采集器级精确静音
 - (BOOL)micMuteEnabled
 {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"vcam_mic_mute"];
@@ -1575,18 +1664,36 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
 
 - (void)enablePushStreamIfNeeded
 {
-    id target = (__bridge id)gLiveAudioCapture;
-    if (!target) return;
-    if (_pushStreamEnabled) return;
+    @synchronized (self) {
+        id target = gLiveAudioCapture;
+        if (!target) return;
+        // 是同一个采集对象且已经打开过，才跳过；抖音 stop/start 重建对象后必须重新打开
+        if (_pushStreamEnabled && _pushStreamTarget == target) return;
 
-    BOOL ok = VCamCallNumber(target, @"enableAudioPushStream:", 1.0);
-    _pushStreamEnabled = ok;
-    NSLog(@"[vcam] enableAudioPushStream -> %@", ok ? @"成功" : @"失败/无此方法");
+        _pushStreamTarget = target;
+        _pushStreamEnabled = NO;
+        BOOL ok = VCamCallNumber(target, @"enableAudioPushStream:", 1.0);
+        _pushStreamEnabled = ok;
+        NSLog(@"[vcam] enableAudioPushStream -> %@", ok ? @"成功" : @"失败/无此方法");
+    }
+}
+
+- (void)captureStopped:(id)target
+{
+    @synchronized (self) {
+        if (!target || _pushStreamTarget == target) {
+            _pushStreamTarget = nil;
+            _pushStreamEnabled = NO;
+            _pushInvocationTarget = nil;
+            _pushInvocation = nil;
+            _pushSelector = NULL;
+        }
+    }
 }
 
 - (void)applyMicMute
 {
-    BOOL shouldMute = [self isEnabled] && [self micMuteEnabled];
+    BOOL shouldMute = (gInjectEnabled != 0) && [self micMuteEnabled];
 
     // 快手：KuaishouRtcEngineContext 单例里的麦克风输入音量
     Class ksCtxCls = objc_getClass("KuaishouRtcEngineContext");
@@ -1622,7 +1729,8 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     }
 
     // 第 0 级（最精准）：设备级音量——只作用在物理麦克风上，不影响我们推送的音频
-    id adm = VCamFindAudioDeviceModule((__bridge id)gLiveAudioCapture);
+    id adm = VCamFindAudioDeviceModule(gLiveAudioCapture);
+    if (!adm) adm = VCamFindAudioDeviceModule(gAudioCapturer);
     if (adm && VCamCallNumber(adm, @"setCaptureVolume:", shouldMute ? 0.0 : 1.0)) {
         self.muteMode = @"设备音量";
         NSLog(@"[vcam] 麦克风%@（设备级 setCaptureVolume）", shouldMute ? @"静音" : @"恢复");
@@ -1630,7 +1738,7 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     }
 
     // 第 1 级：采集器自己的静音
-    id capturer = (__bridge id)gAudioCapturer;
+    id capturer = gAudioCapturer;
     if (capturer) {
         BOOL okCap = VCamCallNumberString(capturer, @"setAudioMute:reason:",
                                           shouldMute ? 1.0 : 0.0, @"vcam");
@@ -1641,31 +1749,18 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
         }
     }
 
-    // 退路：输入流静音（会把推送的音频一起掐掉，只剩静音）
-    id target = (__bridge id)gLiveAudioCapture;
-    if (!target) {
-        NSLog(@"[vcam] 音频对象还没出现，等开播后再静音麦克风");
-        return;
+    // 不再退回到 setInputStreamMute:/setInputStreamVolume:/setCaptureVolume:
+    // 这些会连刚刚推入的内录音频一起掐掉，正是“关麦后内录也没了”的来源。
+    // 宁可保留麦克风，也不牺牲内录。
+    self.muteMode = @"无安全接口";
+    if (shouldMute) {
+        NSLog(@"[vcam] 找不到精确的麦克风静音接口，跳过静音（避免连带关闭内录）");
     }
-
-    // 退路：静音输入流 / 音量归零（会连推送的音频一起静音）
-    BOOL ok = VCamCallNumber(target, @"setInputStreamMute:", shouldMute ? 1.0 : 0.0);
-    NSString *how = @"setInputStreamMute:";
-    if (!ok) {
-        ok = VCamCallNumber(target, @"setInputStreamVolume:", shouldMute ? 0.0 : 1.0);
-        how = @"setInputStreamVolume:";
-    }
-    if (!ok) {
-        ok = VCamCallNumber(target, @"setCaptureVolume:", shouldMute ? 0.0 : 1.0);
-        how = @"setCaptureVolume:";
-    }
-
-    NSLog(@"[vcam] 麦克风静音 %@（%@ %@）", shouldMute ? @"开" : @"关", how, ok ? @"成功" : @"无可用接口");
 }
 
 - (BOOL)targetAvailable
 {
-    return gLiveAudioCapture != NULL;
+    return gLiveAudioCapture != nil;
 }
 
 - (NSUInteger)pushedChunks { return _chunks; }
@@ -1684,14 +1779,24 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     if (fd > 0) shutdown(fd, SHUT_RDWR);
 }
 
+// 改电脑 IP 后：掐断当前音频 socket，让现有 readLoop 自己用新 host 重连
+- (void)restart
+{
+    _generation += 1;
+    if (!_running) [self start];
+    int fd = _fd;
+    if (fd > 0) shutdown(fd, SHUT_RDWR);
+}
+
 - (void)readLoop
 {
-    @autoreleasepool {
-        // 20ms @ 48kHz 立体声 16bit = 3840 字节
-        const size_t chunkBytes = 3840;
-        NSMutableData *buf = [NSMutableData dataWithLength:chunkBytes];
+    // 20ms @ 48kHz 立体声 16bit = 3840 字节
+    const size_t chunkBytes = 3840;
+    NSMutableData *buf = [[NSMutableData alloc] initWithLength:chunkBytes];
 
-        while (_running) {
+    while (_running) {
+        @autoreleasepool {
+            NSUInteger myGeneration = _generation;
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             if (fd < 0) {
                 [NSThread sleepForTimeInterval:2.0];
@@ -1709,30 +1814,35 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
             addr.sin_addr.s_addr = inet_addr([VCamHost() UTF8String]);
 
             if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                if (myGeneration != _generation) {
+                    close(fd);
+                    continue;
+                }
                 _fd = fd;
                 NSLog(@"[vcam] 音频通道已连接 %@:%d", VCamHost(), kAudioPort);
-                while (_running) {
-                    int r = VCamReadFull(fd, buf.mutableBytes, chunkBytes);
-                    if (r == -2) continue;             // 还没数据，继续等
-                    if (r != 1) {
-                        NSLog(@"[vcam] 音频通道断开 r=%d errno=%d", r, r < 0 ? -r : 0);
-                        break;
+                while (_running && _generation == myGeneration) {
+                    // 每块音频一个 pool：音频回调里产生的临时对象都在这里及时释放
+                    @autoreleasepool {
+                        int r = VCamReadFull(fd, buf.mutableBytes, chunkBytes);
+                        if (r == -2) continue;             // 还没数据，继续等
+                        if (r != 1) {
+                            NSLog(@"[vcam] 音频通道断开 r=%d errno=%d", r, r < 0 ? -r : 0);
+                            break;
+                        }
+                        [self pushAudio:buf];
                     }
-                    [self pushAudio:buf];
                 }
                 _fd = -1;
             }
 
             close(fd);
-            if (_running) [NSThread sleepForTimeInterval:2.0];
         }
+        if (_running) [NSThread sleepForTimeInterval:2.0];
     }
 }
 
 - (void)pushAudio:(NSData *)pcm
 {
-    self.latestPCM = pcm;
-
     // 同步一份到纯 C 缓冲，供音频实时线程使用（那边不能碰 Objective-C）
     NSUInteger frames = pcm.length / 4;   // 16bit 立体声
     if (frames > VCAM_PCM_MAX_FRAMES) frames = VCAM_PCM_MAX_FRAMES;
@@ -1751,23 +1861,40 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
         gLevelPCM = peak / 32768.0f;
     }
 
-    if (![self isEnabled]) return;
+    if (!gInjectEnabled) return;
 
-    id target = (__bridge id)gLiveAudioCapture;
+    id target = gLiveAudioCapture;
     if (!target) return;
 
     // 必须先打开外部推流通道，否则 push 的帧会被丢弃
     [self enablePushStreamIfNeeded];
 
-    SEL sel = NSSelectorFromString(@"pushAudioBuffer:andDataLen:sampleRate:channels:andBitsPerSample:timestamp:");
-    if (![target respondsToSelector:sel]) return;
+    // 同一个目标对象只建一次 NSMethodSignature/NSInvocation，之后每个音频块复用
+    NSInvocation *inv = nil;
+    SEL selector = NULL;
+    @synchronized (self) {
+        if (!_pushInvocation || _pushInvocationTarget != target) {
+            SEL sel = NSSelectorFromString(@"pushAudioBuffer:andDataLen:sampleRate:channels:andBitsPerSample:timestamp:");
+            if (![target respondsToSelector:sel]) return;
 
-    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
-    if (!sig || sig.numberOfArguments < 8) return;
+            NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+            if (!sig || sig.numberOfArguments < 8) return;
 
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            NSInvocation *newInv = [NSInvocation invocationWithMethodSignature:sig];
+            if (!newInv) return;
+            [newInv setTarget:target];
+            [newInv setSelector:sel];
+            _pushInvocation = newInv;
+            _pushInvocationTarget = target;
+            _pushSelector = sel;
+        }
+        inv = _pushInvocation;
+        selector = _pushSelector;
+    }
+    if (!inv || !selector) return;
+
     [inv setTarget:target];
-    [inv setSelector:sel];
+    [inv setSelector:selector];
 
     char *bytes = (char *)pcm.bytes;
     unsigned long len = (unsigned long)pcm.length;
@@ -1787,7 +1914,12 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
         [inv invoke];
     } @catch (NSException *e) {
         NSLog(@"[vcam] 音频注入异常: %@", e.reason);
-        gLiveAudioCapture = NULL;
+        gLiveAudioCapture = nil;
+        @synchronized (self) {
+            _pushInvocation = nil;
+            _pushInvocationTarget = nil;
+            _pushSelector = NULL;
+        }
         return;
     }
 
@@ -1811,7 +1943,7 @@ static void VCamInstallAudioHooks(void)
         if (capMethod) {
             IMP capOrig = method_getImplementation(capMethod);
             IMP capRepl = imp_implementationWithBlock(^(id obj, id reason, id completion) {
-                gAudioCapturer = (__bridge void *)obj;
+                gAudioCapturer = obj;
                 VCamTrace(@"IESLiveAudioCapturerImp 开始采集，已记录实例（可用精确静音）");
                 ((void (*)(id, SEL, id, id))capOrig)(obj, capSel, reason, completion);
                 [[VCamAudio shared] applyMicMute];
@@ -1831,7 +1963,7 @@ static void VCamInstallAudioHooks(void)
     if (m1) {
         IMP o1 = method_getImplementation(m1);
         IMP r1 = imp_implementationWithBlock(^(id obj) {
-            gLiveAudioCapture = (__bridge void *)obj;
+            gLiveAudioCapture = obj;
             VCamTrace(@"LiveStreamAudioCapture 开始采集，已记录实例，音频注入就绪");
             ((void (*)(id, SEL))o1)(obj, startSel);
             // 开播后立刻：打开外部推流 + 按当前开关状态静音麦克风
@@ -1847,7 +1979,8 @@ static void VCamInstallAudioHooks(void)
         IMP o2 = method_getImplementation(m2);
         IMP r2 = imp_implementationWithBlock(^(id obj) {
             ((void (*)(id, SEL))o2)(obj, stopSel);
-            if (gLiveAudioCapture == (__bridge void *)obj) gLiveAudioCapture = NULL;
+            [[VCamAudio shared] captureStopped:obj];
+            if (gLiveAudioCapture == obj) gLiveAudioCapture = nil;
             VCamTrace(@"LiveStreamAudioCapture 停止采集，清除实例");
         });
         class_replaceMethod(cls, stopSel, r2, method_getTypeEncoding(m2));
@@ -2199,6 +2332,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 {
     [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:@"vcam_enabled"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+    gVideoEnabled = s.on ? 1 : 0;
     NSLog(@"[vcam] 替换画面 -> %@", s.on ? @"开" : @"关");
 }
 
@@ -2206,12 +2340,14 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 {
     [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:@"vcam_mirror"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+    gVideoMirror = s.on ? 1 : 0;
 }
 
 - (void)fitChanged:(UISegmentedControl *)seg
 {
     [[NSUserDefaults standardUserDefaults] setBool:seg.selectedSegmentIndex == 1 forKey:@"vcam_fill"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+    gVideoFill = seg.selectedSegmentIndex == 1 ? 1 : 0;
 }
 
 - (void)connectTapped
@@ -2226,6 +2362,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     [[NSUserDefaults standardUserDefaults] synchronize];
     [_hostField resignFirstResponder];
     [[VCamClient shared] restart];
+    [[VCamAudio shared] restart];
     NSLog(@"[vcam] 电脑 IP 改为 %@，正在重连", ip);
 }
 
@@ -2301,7 +2438,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     _micBar.frame = CGRectMake(0, 0, micW, 12);
 
     // 底层开关没开时，麦克风电平读不到
-    BOOL hookOn = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_au_hook"];
+    BOOL hookOn = _auSwitch ? _auSwitch.isOn : NO;
     _micBar.backgroundColor = hookOn
         ? [UIColor colorWithRed:0.45 green:0.62 blue:0.42 alpha:1.0]
         : [UIColor colorWithWhite:0.6 alpha:0.5];
@@ -2337,6 +2474,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     NSInteger r = ((degrees % 360) + 360) % 360;
     [[NSUserDefaults standardUserDefaults] setInteger:r forKey:@"vcam_rotation"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+    gVideoRotation = (int)r;
     [self updateRotationLabel];
     NSLog(@"[vcam] 旋转 -> %ld°", (long)r);
 }
@@ -2839,7 +2977,8 @@ static void VCamSwizzleDelegate(Class cls)
     IMP replacement = imp_implementationWithBlock(^(id self, AVCaptureOutput *output,
                                                    CMSampleBufferRef sampleBuffer,
                                                    AVCaptureConnection *connection) {
-        VCamClient *client = [VCamClient shared];
+        @autoreleasepool {
+            VCamClient *client = [VCamClient shared];
 
         // 诊断 1：确认回调真的进了、原帧格式、有没有电脑画面
         static int diagCalls = 0;
@@ -2866,6 +3005,8 @@ static void VCamSwizzleDelegate(Class cls)
             NSString *reason = client.lastReason ? client.lastReason : @"未知原因";
             VCamReportDiag(@"result", reason, client.latestJPEG, age, st, d);
         }
+
+        }   // @autoreleasepool
 
         // 像素已经就地写进原帧缓冲区，直接把原帧交给下游
         ((void (*)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *))original)(
@@ -2912,6 +3053,16 @@ static void VCamInit(void)
 {
     @autoreleasepool {
         gSwizzledClasses = [NSMutableSet set];
+
+        // 先把持久化配置读进内存，之后采集回调/音频回调都不再反复读 NSUserDefaults
+        NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
+        id enabledValue = [prefs objectForKey:@"vcam_enabled"];
+        gVideoEnabled = enabledValue ? ([enabledValue boolValue] ? 1 : 0) : 1;
+        gVideoRotation = (int)((([prefs integerForKey:@"vcam_rotation"] % 360) + 360) % 360);
+        gVideoFill = [prefs boolForKey:@"vcam_fill"] ? 1 : 0;
+        gVideoMirror = [prefs boolForKey:@"vcam_mirror"] ? 1 : 0;
+        gInjectEnabled = [[VCamAudio shared] isEnabled] ? 1 : 0;
+
         NSLog(@"[vcam] dylib 已加载，目标 %@:%d", VCamHost(), kFramePort);
         VCamInstallHooks();
         VCamInstallAudioProbes();
@@ -2924,7 +3075,6 @@ static void VCamInit(void)
                        dispatch_get_main_queue(), ^{
             [[VCamClient shared] start];
             [[VCamAudio shared] start];
-            gInjectEnabled = [[VCamAudio shared] isEnabled] ? 1 : 0;
             [[VCamOverlay shared] install];
         });
     }

@@ -9,14 +9,14 @@ OBS → RTMP → 电脑端(stream-relay) → WebSocket /ws 推 MJPEG → 本 dyl
 ## 目录
 
 ```
-VCam.m                    全部逻辑（hook + 收帧 + 解码）
+VCam.m                    全部逻辑（hook + 收帧 + 解码 + 音频注入 + 悬浮面板）
 Makefile                  Theos 普通动态库工程（不是 tweak）
 .github/workflows/build.yml  GitHub Actions：macOS 上自动编译并产出 dylib
 ```
 
 ## 一、改电脑 IP
 
-打开 `VCam.m`，把第 26 行改成你电脑的局域网 IP：
+打开 `VCam.m`，把 `kDefaultHost` 那一行改成你电脑的局域网 IP：
 
 ```objc
 static NSString *const kDefaultHost = @"192.168.1.42";
@@ -37,6 +37,8 @@ static NSString *const kDefaultHost = @"192.168.1.42";
 1. 确认手机已装 **TrollStore** 和 **TrollFools**（巨魔注入器）
 2. 打开 TrollFools → 选 **抖音** → 注入 → 选择下载的 `DouyinVCam.dylib`
 3. 完全杀掉抖音后重新打开
+
+打开抖音后右上角会出现 🐱 悬浮球，点开可设置电脑 IP、重连、替换画面、镜像、旋转、声音内录、静音麦克风和查看音频路径诊断。"底层实验" 默认关闭，不建议长期打开；切换后需要重启 App 才生效。
 
 ## 四、验证是否生效
 
@@ -61,13 +63,16 @@ static NSString *const kDefaultHost = @"192.168.1.42";
 
 ## 五、已知限制
 
-- **只 hook 了 `AVCaptureVideoDataOutput`**。如果抖音改用自定义采集管线，这个 hook 不生效，
+- **视频侧只 hook 了 `AVCaptureVideoDataOutput`**。如果抖音改用自定义采集管线，这个 hook 不生效，
   日志里就不会出现「已接管」。
 - **输出格式固定 420f**（`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`）。
   如果抖音要求别的像素格式，画面会花屏或黑屏。
 - **不含任何反检测逻辑**。抖音有完整性校验，可能闪退、可能识别、可能封号，后果自负。
 - 电脑断流超过 2 秒会自动**回落真实摄像头**，避免直播定格。
 - 帧率 12fps 是电脑端给的（MJPEG，约 2Mbps），画面流畅度不如原生 30fps。
+- **声音内录**依赖抖音的 `LiveStreamAudioCapture`。抖音自己停掉/重建采集（例如关麦）后，插件会在下次 `startAudioCapture` 时重新打开推流；如果本次直播内录已经停了，通常需要重新开麦或重启 App，不能靠重复点面板开关恢复。
+- **静音麦克风**只使用设备级 `setCaptureVolume:` 或采集器级 `setAudioMute:reason:`。找不到安全接口时会保留麦克风，避免把推送的内录音频一起静音；具体走了哪条路看“查看音频路径诊断”。
+- **底层实验**（AudioUnitRender 拦截）默认关闭，打开后需要重启 App，存在兼容性/闪退风险。
 
 ## 六、调试顺序（很重要）
 
