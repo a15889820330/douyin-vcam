@@ -1,0 +1,76 @@
+name: build-douyin-switch
+
+on:
+  push:
+    paths:
+      - 'douyin-switch/**'
+      - '.github/workflows/build-switch.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/theos/bin" >> "$GITHUB_PATH"
+
+      - name: Install iOS SDK
+        run: |
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          cd "$RUNNER_TEMP/sdks"
+          git sparse-checkout set iPhoneOS16.5.sdk || true
+          if [ ! -d "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" ]; then
+            git sparse-checkout disable
+          fi
+          SDK=$(ls "$RUNNER_TEMP/sdks" | grep '^iPhoneOS' | sort -V | tail -1)
+          cp -R "$RUNNER_TEMP/sdks/$SDK" "$THEOS/sdks/"
+
+      - name: Install ldid
+        run: |
+          brew install ldid || true
+          if command -v ldid >/dev/null 2>&1; then
+            ln -sf "$(command -v ldid)" "$THEOS/bin/ldid"
+          else
+            curl -L -o "$THEOS/bin/ldid" \
+              https://github.com/theos/ldid/releases/latest/download/ldid_macosx_x86_64
+            chmod +x "$THEOS/bin/ldid"
+          fi
+          "$THEOS/bin/ldid" -v 2>&1 | head -3 || true
+
+      - name: Build
+        run: |
+          cd douyin-switch
+          make -j4 2>&1 | tee build.log
+
+      - name: Sign and package
+        run: |
+          set -e
+          cd douyin-switch
+          APP=$(find .theos -name 'DouyinSwitch.app' -type d | head -1)
+          echo "APP=$APP"
+          if [ -z "$APP" ]; then
+            echo "app not found"
+            find .theos -maxdepth 4 -print || true
+            exit 1
+          fi
+          ls -la "$APP" | head -40
+          "$THEOS/bin/ldid" -S"$PWD/entitlements.plist" "$APP/DouyinSwitch"
+          "$THEOS/bin/ldid" -e "$APP/DouyinSwitch" | head -5
+          rm -rf /tmp/dys_payload
+          mkdir -p /tmp/dys_payload/Payload
+          cp -R "$APP" /tmp/dys_payload/Payload/
+          cd /tmp/dys_payload
+          zip -qry "$GITHUB_WORKSPACE/DouyinSwitch.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/DouyinSwitch.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouyinSwitch-ipa
+          path: DouyinSwitch.ipa
+          if-no-files-found: error
