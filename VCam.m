@@ -1452,8 +1452,10 @@ static void VCamInstallKuaishouHooks(void)
     }
 }
 
-// 抖音直播的音频采集对象（LiveStreamAudioCapture），在 startAudioCapture 时记下来
-static __weak id gLiveAudioCapture = nil;
+// 抖音直播的音频采集对象（LiveStreamAudioCapture）。
+// 注意必须强引用：抖音在 startAudioCapture 返回后可能释放临时包装对象，
+// 用 __weak 会立刻变成 nil，面板就会显示“未适配本App”。
+static __strong id gLiveAudioCapture = nil;
 
 // 在对象的实例变量里找一个响应指定 selector 的对象（属性名不固定时兜底）
 static id VCamFindIvarRespondingTo(id obj, SEL sel)
@@ -1938,13 +1940,18 @@ static void VCamInstallAudioHooks(void)
 {
     Class capCls = objc_getClass("IESLiveAudioCapturerImp");
     if (capCls) {
-        SEL capSel = NSSelectorFromString(@"startAudioCaptureWithReason:completion:");
-        Method capMethod = class_getInstanceMethod(capCls, capSel);
-        if (capMethod) {
+        NSArray *capStarts = @[
+            @"startAudioCaptureWithReason:completion:",
+            @"aweprivacy_audio_startAudioCaptureWithReason:completion:",
+        ];
+        for (NSString *name in capStarts) {
+            SEL capSel = NSSelectorFromString(name);
+            Method capMethod = class_getInstanceMethod(capCls, capSel);
+            if (!capMethod) continue;
             IMP capOrig = method_getImplementation(capMethod);
             IMP capRepl = imp_implementationWithBlock(^(id obj, id reason, id completion) {
                 gAudioCapturer = obj;
-                VCamTrace(@"IESLiveAudioCapturerImp 开始采集，已记录实例（可用精确静音）");
+                VCamTrace(@"IESLiveAudioCapturerImp %@ 开始采集，已记录实例（可用精确静音）", name);
                 ((void (*)(id, SEL, id, id))capOrig)(obj, capSel, reason, completion);
                 [[VCamAudio shared] applyMicMute];
             });
@@ -1958,13 +1965,24 @@ static void VCamInstallAudioHooks(void)
         return;
     }
 
-    SEL startSel = @selector(startAudioCapture);
-    Method m1 = class_getInstanceMethod(cls, startSel);
-    if (m1) {
+    // 抖音新版本会走 aweprivavcy_audio_startAudioCapture 这层隐私包装；
+    // 只 hook startAudioCapture 会漏掉它，导致 gLiveAudioCapture 一直为空。
+    NSArray *startNames = @[
+        @"startAudioCapture",
+        @"aweprivavcy_audio_startAudioCapture",
+        @"aweprivacy_audio_startAudioCapture",
+        @"startFakeAudioCapture",
+        @"aweprivavcy_audio_startFakeAudioCapture",
+        @"aweprivacy_audio_startFakeAudioCapture",
+    ];
+    for (NSString *name in startNames) {
+        SEL startSel = NSSelectorFromString(name);
+        Method m1 = class_getInstanceMethod(cls, startSel);
+        if (!m1 || method_getNumberOfArguments(m1) != 2) continue;
         IMP o1 = method_getImplementation(m1);
         IMP r1 = imp_implementationWithBlock(^(id obj) {
             gLiveAudioCapture = obj;
-            VCamTrace(@"LiveStreamAudioCapture 开始采集，已记录实例，音频注入就绪");
+            VCamTrace(@"LiveStreamAudioCapture %@ 开始采集，已记录实例，音频注入就绪", name);
             ((void (*)(id, SEL))o1)(obj, startSel);
             // 开播后立刻：打开外部推流 + 按当前开关状态静音麦克风
             [[VCamAudio shared] enablePushStreamIfNeeded];
@@ -1973,20 +1991,30 @@ static void VCamInstallAudioHooks(void)
         class_replaceMethod(cls, startSel, r1, method_getTypeEncoding(m1));
     }
 
-    SEL stopSel = @selector(stopAudioCapture);
-    Method m2 = class_getInstanceMethod(cls, stopSel);
-    if (m2) {
+    NSArray *stopNames = @[
+        @"stopAudioCapture",
+        @"aweprivavcy_audio_stopAudioCapture",
+        @"aweprivacy_audio_stopAudioCapture",
+        @"stopFakeAudioCapture",
+        @"aweprivavcy_audio_stopFakeAudioCapture",
+        @"aweprivacy_audio_stopFakeAudioCapture",
+    ];
+    for (NSString *name in stopNames) {
+        SEL stopSel = NSSelectorFromString(name);
+        Method m2 = class_getInstanceMethod(cls, stopSel);
+        if (!m2 || method_getNumberOfArguments(m2) != 2) continue;
         IMP o2 = method_getImplementation(m2);
         IMP r2 = imp_implementationWithBlock(^(id obj) {
             ((void (*)(id, SEL))o2)(obj, stopSel);
             [[VCamAudio shared] captureStopped:obj];
             if (gLiveAudioCapture == obj) gLiveAudioCapture = nil;
-            VCamTrace(@"LiveStreamAudioCapture 停止采集，清除实例");
+            VCamTrace(@"LiveStreamAudioCapture %@ 停止采集，清除实例", name);
         });
         class_replaceMethod(cls, stopSel, r2, method_getTypeEncoding(m2));
     }
 
-    VCamTrace(@"音频注入 hook 已安装");
+    VCamTrace(@"音频注入 hook 已安装（start/stop 共 %lu 个入口）",
+              (unsigned long)(startNames.count + stopNames.count));
 }
 
 // ======================= 悬浮控制面板（奶油 + 暖黄） =======================
