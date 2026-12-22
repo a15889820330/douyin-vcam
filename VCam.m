@@ -914,6 +914,7 @@ static NSString *VCamSymbolScanReport(void)
 
 static NSString *VCamRuntimeLogReport(void);
 static NSString *VCamSafeAudioReport(void);
+static NSString *VCamAudioReport(void) __attribute__((unused));
 
 static NSString *VCamAudioReport(void)
 {
