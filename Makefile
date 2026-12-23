@@ -7,7 +7,7 @@ FINALPACKAGE = 1
 include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = DouyinVCam
-DouyinVCam_FILES = VCam.m
+DouyinVCam_FILES = VCam.m Watchdog.m
 DouyinVCam_CFLAGS = -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations
 DouyinVCam_FRAMEWORKS = Foundation UIKit AVFoundation CoreImage CoreMedia CoreVideo ImageIO
 DouyinVCam_LIBRARIES =

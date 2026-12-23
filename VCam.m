@@ -32,8 +32,8 @@ static NSString *const kDefaultHost = @"192.168.1.42";
 static const int kFramePort = 9003;
 // 裸 TCP 音频端口（电脑端 audio.js 里的 tcpPort）
 static const int kAudioPort = 9004;
-// 断流多久回落到真实摄像头（给看门狗留出重连时间，避免短暂卡顿就闪回真实摄像头）
-static const NSTimeInterval kStaleSeconds = 8.0;
+// 断流多久回落到真实摄像头
+static const NSTimeInterval kStaleSeconds = 2.0;
 // 是否显示调试提示框（调好后关掉，只留控制面板）
 static const BOOL kShowAlerts = NO;
 // 是否显示逐帧诊断（排查 hook 时临时打开）
@@ -62,11 +62,6 @@ static int gScanSections = 0;
 // 实时电平（0~1），供面板波形显示
 static volatile float gLevelPCM = 0.0f;
 static volatile float gLevelMic = 0.0f;
-
-// 看门狗统计（方便诊断报告里确认有没有触发过）
-static volatile NSUInteger gWatchdogVideoRestarts = 0;
-static volatile NSUInteger gWatchdogAudioRestarts = 0;
-static volatile NSUInteger gWatchdogCacheTrims = 0;
 
 // ======================= 崩溃取证日志 =======================
 // 每行都落盘并 flush：App 崩溃后重启仍能读到最后一步，用来定位死在哪
@@ -198,7 +193,6 @@ static int VCamReadFull(int fd, void *buf, size_t len)
 @property (nonatomic, strong) NSData *cachedJPEG;
 @property (nonatomic, strong) CIImage *cachedImage;
 - (void)restart;
-- (void)trimCaches;
 - (void)connectLoopWithGeneration:(NSNumber *)generation;
 + (instancetype)shared;
 - (void)start;
@@ -254,15 +248,6 @@ static int VCamReadFull(int fd, void *buf, size_t len)
                    dispatch_get_main_queue(), ^{
         [weakSelf start];
     });
-}
-
-// 看门狗用：清掉解码缓存，下一帧到达时会重新解码；不动正在使用的最后一帧
-- (void)trimCaches
-{
-    @synchronized (self) {
-        self.cachedJPEG = nil;
-        self.cachedImage = nil;
-    }
 }
 
 - (void)connectLoopWithGeneration:(NSNumber *)generationObj
@@ -1612,7 +1597,6 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
 - (void)start;
 - (void)stop;
 - (void)restart;
-- (void)trimCaches;
 - (void)captureStopped:(id)target;
 - (BOOL)isEnabled;
 - (void)setEnabled:(BOOL)enabled;
@@ -1621,7 +1605,6 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
 - (void)applyMicMute;
 - (BOOL)targetAvailable;
 @property (atomic, copy) NSString *muteMode;
-@property (atomic, assign) NSTimeInterval lastChunkAt;
 @property (atomic, assign) float ksSavedVolume;
 @property (atomic, assign) BOOL ksVolumeSaved;
 @property (atomic, strong) NSData *latestPCM;
@@ -1809,21 +1792,6 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
     if (fd > 0) shutdown(fd, SHUT_RDWR);
 }
 
-// 看门狗用：清掉推送用的调用缓存；正在直播时继续保留当前 PCM 缓冲，避免出静音空档
-- (void)trimCaches
-{
-    self.latestPCM = nil;
-    @synchronized (self) {
-        _pushInvocation = nil;
-        _pushInvocationTarget = nil;
-        _pushSelector = NULL;
-    }
-    if (!gInjectEnabled) {
-        gPCMFrames = 0;
-        gPCMReadPos = 0.0;
-    }
-}
-
 - (void)readLoop
 {
     // 20ms @ 48kHz 立体声 16bit = 3840 字节
@@ -1961,7 +1929,6 @@ static BOOL VCamCallNumber(id target, NSString *selectorName, double value)
 
     _samples += pcm.length / 4;   // 16bit × 2 声道 = 4 字节/采样
     _chunks += 1;
-    self.lastChunkAt = [NSDate timeIntervalSinceReferenceDate];
     if (_chunks == 1) {
         NSLog(@"[vcam] 已推送第一块音频 %lu 字节", (unsigned long)pcm.length);
     }
@@ -2995,116 +2962,6 @@ static NSString *VCamRuntimeLogReport(void)
     return out;
 }
 
-// ======================= 看门狗 =======================
-// 只重置我们自己的接收线程/解码缓存；不改抖音的采集对象。
-// 正常直播 5 分钟软重置一次，检测到 4 秒无新帧/新音频块则自动重连。
-
-static dispatch_source_t gWatchdogTimer = NULL;
-static NSUInteger gWatchdogLastFrameCount = 0;
-static NSUInteger gWatchdogLastAudioChunks = 0;
-static NSTimeInterval gWatchdogLastFrameAt = 0;
-static NSTimeInterval gWatchdogLastAudioAt = 0;
-static NSTimeInterval gWatchdogLastVideoRestart = 0;
-static NSTimeInterval gWatchdogLastAudioRestart = 0;
-static NSTimeInterval gWatchdogLastCacheTrim = 0;
-static NSTimeInterval gWatchdogLastPeriodicReset = 0;
-
-static void VCamWatchdogTick(void)
-{
-    @autoreleasepool {
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        VCamClient *client = [VCamClient shared];
-        VCamAudio *audio = [VCamAudio shared];
-
-        NSUInteger fc = client.frameCount;
-        if (fc != gWatchdogLastFrameCount) {
-            gWatchdogLastFrameCount = fc;
-            if (fc > 0) gWatchdogLastFrameAt = now;
-        }
-        NSUInteger ac = audio.pushedChunks;
-        if (ac != gWatchdogLastAudioChunks) {
-            gWatchdogLastAudioChunks = ac;
-            if (ac > 0) gWatchdogLastAudioAt = now;
-        }
-
-        // 画面 4 秒没有新帧：重启视频接收通道。服务端连上后会立刻补发最后一帧。
-        if (gVideoEnabled && fc > 0 && now - gWatchdogLastFrameAt > 4.0 &&
-            now - gWatchdogLastVideoRestart > 10.0 && now - client.latestAt < 60.0) {
-            gWatchdogLastVideoRestart = now;
-            gWatchdogVideoRestarts += 1;
-            VCamLogLine([NSString stringWithFormat:@"看门狗：画面 %.1f 秒无新帧，重启视频通道",
-                         now - gWatchdogLastFrameAt]);
-            [client restart];
-        }
-
-        // 音频 4 秒没有新块：重启音频接收通道
-        BOOL audioOn = audio.isEnabled && audio.targetAvailable;
-        if (audioOn && ac > 0 && now - gWatchdogLastAudioAt > 4.0 &&
-            now - gWatchdogLastAudioRestart > 10.0 && now - audio.lastChunkAt < 60.0) {
-            gWatchdogLastAudioRestart = now;
-            gWatchdogAudioRestarts += 1;
-            VCamLogLine([NSString stringWithFormat:@"看门狗：音频 %.1f 秒无新块，重启音频通道",
-                         now - gWatchdogLastAudioAt]);
-            [audio restart];
-        }
-
-        // 每 30 秒清理解码/调用缓存；不丢最后一帧、不清正在使用的 PCM
-        if (now - gWatchdogLastCacheTrim > 30.0) {
-            gWatchdogLastCacheTrim = now;
-            [client trimCaches];
-            [audio trimCaches];
-            gWatchdogCacheTrims += 1;
-        }
-
-        // 正常直播每 5 分钟软重置一次接收线程
-        BOOL videoActive = gWatchdogLastFrameAt > 0 && now - gWatchdogLastFrameAt < 60.0;
-        BOOL audioActive = gWatchdogLastAudioAt > 0 && now - gWatchdogLastAudioAt < 60.0;
-        if (now - gWatchdogLastPeriodicReset > 300.0 && (videoActive || audioActive)) {
-            gWatchdogLastPeriodicReset = now;
-            VCamLogLine(@"看门狗：5 分钟软重置，清理缓存并重连音视频接收");
-            [client trimCaches];
-            [audio trimCaches];
-            if (gVideoEnabled) {
-                [client restart];
-                gWatchdogLastVideoRestart = now;
-                gWatchdogVideoRestarts += 1;
-            }
-            if (audioOn) {
-                [audio restart];
-                gWatchdogLastAudioRestart = now;
-                gWatchdogAudioRestarts += 1;
-            }
-        }
-    }
-}
-
-static void VCamStartWatchdog(void)
-{
-    if (gWatchdogTimer) return;
-
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    gWatchdogLastCacheTrim = now;
-    gWatchdogLastPeriodicReset = now;
-    gWatchdogLastVideoRestart = now;
-    gWatchdogLastAudioRestart = now;
-    gWatchdogLastFrameCount = 0;
-    gWatchdogLastAudioChunks = 0;
-    gWatchdogLastFrameAt = 0;
-    gWatchdogLastAudioAt = 0;
-
-    dispatch_queue_t q = dispatch_queue_create("vcam.watchdog", DISPATCH_QUEUE_SERIAL);
-    gWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-    dispatch_source_set_timer(gWatchdogTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                              (uint64_t)(2 * NSEC_PER_SEC),
-                              (uint64_t)(NSEC_PER_SEC / 2));
-    dispatch_source_set_event_handler(gWatchdogTimer, ^{
-        @autoreleasepool { VCamWatchdogTick(); }
-    });
-    dispatch_resume(gWatchdogTimer);
-    VCamLogLine(@"看门狗已启动（每 2 秒检查）");
-}
-
 // 精简诊断：只读，不做全类扫描/符号扫描，避免在抖音里点日志就闪退
 static NSString *VCamSafeAudioReport(void)
 {
@@ -3121,10 +2978,6 @@ static NSString *VCamSafeAudioReport(void)
     [out appendFormat:@"底层渲染回调/填充: %d / %d\n", gRenderCalls, gRenderFills];
     [out appendFormat:@"符号扫描命中: %d，真实地址: %@\n",
      gSymbolNameHits, gSymbolRealFound ? @"已拿到" : @"未拿到"];
-    [out appendFormat:@"看门狗: 视频重启 %lu 次，音频重启 %lu 次，缓存清理 %lu 次\n",
-     (unsigned long)gWatchdogVideoRestarts,
-     (unsigned long)gWatchdogAudioRestarts,
-     (unsigned long)gWatchdogCacheTrims];
 
     [out appendString:@"\n== 运行时音频调用记录 ==\n"];
     @synchronized (gAudioTrace) {
@@ -3271,7 +3124,6 @@ static void VCamInit(void)
         VCamInstallAudioHooks();
         VCamInstallKuaishouHooks();
         VCamInstallAudioUnitHook();
-        VCamStartWatchdog();
 
         // 加载后 2 秒：开始收帧 + 弹出控制面板
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
