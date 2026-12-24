@@ -1,0 +1,18 @@
+﻿DouyinVCam 源码包（看门狗版）
+============================
+
+用途：修改插件 UI / 添加功能 / 重新编译 VCam。
+
+文件：
+  VCam.m                  抖音虚拟摄像头主源码
+  Watchdog.m              独立看门狗源文件（不改 VCam.m 里的音频代码）
+  Makefile                Theos 编译配置
+  .github\workflows\build.yml  GitHub Actions 自动编译
+  audio-source\douyin_audio.c  独立音频模块源码（当前包里默认不改它）
+
+编译：
+  推送到 GitHub 后由 Actions 自动编译，或使用 Theos。
+
+注意：
+  - 只改 VCam/Watchdog 即可；没有要求时不要改 audio-source。
+  - 编译出新 dylib 后，用「抖音更新工具包.zip」里的 rebuild_douyin.py 重新装进新版抖音 IPA。

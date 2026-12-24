@@ -17,6 +17,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
+#import <math.h>
 #import <dlfcn.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -2019,12 +2020,103 @@ static void VCamInstallAudioHooks(void)
               (unsigned long)(startNames.count + stopNames.count));
 }
 
-// ======================= 悬浮控制面板（奶油 + 暖黄） =======================
+// ======================= 悬浮控制面板（深海蓝 + 霓虹） =======================
+//
+// 视觉方向：深蓝黑底 / 蓝青渐变的圆角卡片 / 发光圆环 / 半透明玻璃质感。
+// 所有控件仍然调用原来的 VCamClient / VCamAudio 接口，音频注入逻辑不变。
 
-static UIColor *VCamInk(void)    { return [UIColor colorWithRed:0.18 green:0.17 blue:0.14 alpha:1.0]; }
-static UIColor *VCamCard(void)   { return [UIColor colorWithRed:1.00 green:0.99 blue:0.96 alpha:0.97]; }
-static UIColor *VCamAccent(void) { return [UIColor colorWithRed:0.96 green:0.81 blue:0.47 alpha:1.0]; }
-static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 blue:0.49 alpha:1.0]; }
+static UIColor *VCamHex(uint32_t rgb, CGFloat alpha)
+{
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:alpha];
+}
+
+static UIColor *VCamTextColor(void)     { return VCamHex(0xF3F7FF, 1.0); }
+static UIColor *VCamSubColor(void)      { return VCamHex(0x93A5C4, 1.0); }
+static UIColor *VCamAccentBlue(void)    { return VCamHex(0x4FA8FF, 1.0); }
+static UIColor *VCamAccentDeep(void)    { return VCamHex(0x2B66FF, 1.0); }
+static UIColor *VCamCyanColor(void)     { return VCamHex(0x58D8FF, 1.0); }
+static UIColor *VCamGreenColor(void)    { return VCamHex(0x4BE3A6, 1.0); }
+static UIColor *VCamWarnColor(void)     { return VCamHex(0xFFB35C, 1.0); }
+static UIColor *VCamHairlineColor(void) { return [UIColor colorWithWhite:1.0 alpha:0.07]; }
+static UIColor *VCamSectionBG(void)     { return VCamHex(0x0D1B34, 0.84); }
+
+static NSArray *VCamCGColors(NSArray<UIColor *> *colors)
+{
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:colors.count];
+    for (UIColor *c in colors) {
+        [out addObject:(__bridge id)c.CGColor];
+    }
+    return out;
+}
+
+static CAGradientLayer *VCamGradient(NSArray<UIColor *> *colors, CGPoint start, CGPoint end)
+{
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.colors = VCamCGColors(colors);
+    g.startPoint = start;
+    g.endPoint = end;
+    return g;
+}
+
+static CAGradientLayer *VCamRadialGlow(NSArray<UIColor *> *colors, CGRect frame)
+{
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.type = kCAGradientLayerRadial;
+    g.colors = VCamCGColors(colors);
+    g.locations = @[ @0.0, @1.0 ];
+    g.startPoint = CGPointMake(0.5, 0.5);
+    g.endPoint = CGPointMake(0.5, 1.0);
+    g.frame = frame;
+    return g;
+}
+
+static UIImage *VCamSymbolImage(NSString *name, CGFloat pointSize, UIColor *tint)
+{
+    UIImageSymbolConfiguration *cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:pointSize
+                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *image = [UIImage systemImageNamed:name withConfiguration:cfg];
+    if (!image) return nil;
+    return [image imageWithTintColor:tint renderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+// 自动撑满的渐变按钮
+@interface VCamGradientButton : UIButton
+@property (nonatomic, strong) CAGradientLayer *vcamGradientLayer;
+@property (nonatomic, assign) CGFloat vcamCornerRadius;
++ (instancetype)vcamButtonWithColors:(NSArray<UIColor *> *)colors;
+@end
+
+@implementation VCamGradientButton
+
++ (instancetype)vcamButtonWithColors:(NSArray<UIColor *> *)colors
+{
+    VCamGradientButton *button = [[VCamGradientButton alloc] initWithFrame:CGRectZero];
+    button.backgroundColor = [UIColor clearColor];
+    button.layer.masksToBounds = NO;
+    button.vcamGradientLayer = VCamGradient(colors, CGPointMake(0, 0), CGPointMake(1, 1));
+    button.vcamGradientLayer.masksToBounds = YES;
+    [button.layer insertSublayer:button.vcamGradientLayer atIndex:0];
+    return button;
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    self.vcamGradientLayer.frame = self.bounds;
+    self.vcamGradientLayer.cornerRadius = self.vcamCornerRadius;
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.78 : 1.0;
+}
+
+@end
 
 // 触摸穿透的窗口：只有面板本身接收点击，其它区域照常交给抖音
 @interface VCamWindow : UIWindow
@@ -2039,6 +2131,172 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 }
 @end
 
+static const float kVCamPixelEQPattern[43] = {
+    0.044f, 0.212f, 0.328f, 0.550f, 0.382f, 0.271f, 0.155f, 0.101f,
+    0.155f, 0.271f, 0.498f, 0.723f, 1.000f, 0.779f, 0.609f, 0.382f,
+    0.214f, 0.158f, 0.212f, 0.328f, 0.498f, 0.725f, 0.834f, 0.725f,
+    0.553f, 0.269f, 0.158f, 0.046f, 0.103f, 0.212f, 0.382f, 0.271f,
+    0.158f, 0.099f, 0.046f, 0.044f, 0.101f, 0.269f, 0.553f, 0.384f,
+    0.269f, 0.155f, 0.044f
+};
+
+// 参考图样式的像素格均衡器：黑底 + 43 列方块 + 紫/品红/橙/淡黄配色。
+@interface VCamPixelEQView : UIView
+- (void)updateLevel:(CGFloat)level phase:(CGFloat)phase;
+@end
+
+@implementation VCamPixelEQView
+{
+    float _heights[43];
+    CGFloat _phase;
+    CGFloat _level;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor blackColor];
+        self.layer.cornerRadius = 14.0;
+        self.layer.masksToBounds = YES;
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
+
+- (void)updateLevel:(CGFloat)level phase:(CGFloat)phase
+{
+    _level = MAX((CGFloat)0.0, MIN((CGFloat)1.0, level));
+    _phase = phase;
+    if (_level <= 0.01) {
+        for (int i = 0; i < 43; i++) _heights[i] = 0.0f;
+    } else {
+        CGFloat drive = 0.35 + 0.65 * _level;
+        for (int i = 0; i < 43; i++) {
+            CGFloat wobble = 0.88 + 0.12 * sin((double)(_phase + (CGFloat)i * 0.35));
+            float h = (float)(kVCamPixelEQPattern[i] * drive * wobble);
+            if (h > 1.0f) h = 1.0f;
+            if (h < 0.0f) h = 0.0f;
+            _heights[i] = h;
+        }
+    }
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    [super drawRect:rect];
+    [[UIColor blackColor] setFill];
+    UIRectFill(self.bounds);
+
+    const int cols = 43;
+    CGFloat padX = 8.0, padY = 8.0;
+    CGFloat gapX = 2.0, gapY = 1.5;
+    CGFloat blockH = 3.5;
+    CGFloat usableW = self.bounds.size.width - padX * 2.0 - gapX * (CGFloat)(cols - 1);
+    if (usableW <= 0) return;
+    CGFloat blockW = usableW / (CGFloat)cols;
+    int maxRows = (int)floor(((self.bounds.size.height - padY * 2.0) + gapY) / (blockH + gapY));
+    if (maxRows < 1) return;
+
+    for (int i = 0; i < cols; i++) {
+        float h = _heights[i];
+        if (h < 0.0f) h = 0.0f;
+        if (h > 1.0f) h = 1.0f;
+        int lit = (int)lroundf(h * (float)maxRows);
+        if (lit <= 0) continue;
+
+        // 顶端是固定的浅黄高光区，越高越明显；主体从深紫过渡到横向色相。
+        int capRows = MAX(6, (int)lroundf((float)lit * 0.4f));
+        if (capRows > lit) capRows = lit;
+        CGFloat x = padX + (CGFloat)i * (blockW + gapX);
+        CGFloat hueX = 280.0 + 125.0 * ((CGFloat)i / (CGFloat)(cols - 1));
+
+        for (int r = 0; r < lit; r++) {
+            UIColor *c = nil;
+            int fromTop = lit - 1 - r;
+            if (fromTop < capRows) {
+                c = [UIColor colorWithRed:0.95 green:0.87 blue:0.60 alpha:1.0];
+            } else {
+                int bodyRows = lit - capRows;
+                CGFloat t = bodyRows > 1 ? (CGFloat)r / (CGFloat)(bodyRows - 1) : 1.0;
+                CGFloat hue = 280.0 + (hueX - 280.0) * t;
+                CGFloat brightness = 0.55 + 0.35 * t;
+                c = [UIColor colorWithHue:(CGFloat)fmod((double)(hue / 360.0), 1.0)
+                               saturation:0.82
+                               brightness:brightness
+                                    alpha:1.0];
+            }
+            CGFloat y = self.bounds.size.height - padY - (CGFloat)(r + 1) * blockH - (CGFloat)r * gapY;
+            [c setFill];
+            UIRectFill(CGRectMake(x, y, blockW, blockH));
+        }
+    }
+}
+@end
+
+// 麦克风的像素格电平条，和上方均衡器保持同一套配色。
+@interface VCamPixelMeterView : UIView
+- (void)updateLevel:(CGFloat)level active:(BOOL)active;
+@end
+
+@implementation VCamPixelMeterView
+{
+    CGFloat _level;
+    BOOL _active;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor blackColor];
+        self.layer.cornerRadius = 6.0;
+        self.layer.masksToBounds = YES;
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
+
+- (void)updateLevel:(CGFloat)level active:(BOOL)active
+{
+    _level = MAX((CGFloat)0.0, MIN((CGFloat)1.0, level));
+    _active = active;
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    [super drawRect:rect];
+    [[UIColor blackColor] setFill];
+    UIRectFill(self.bounds);
+
+    const int cols = 43;
+    CGFloat padX = 2.0, padY = 2.0, gapX = 2.0;
+    CGFloat usableW = self.bounds.size.width - padX * 2.0 - gapX * (CGFloat)(cols - 1);
+    if (usableW <= 0) return;
+    CGFloat blockW = usableW / (CGFloat)cols;
+    CGFloat blockH = MAX((CGFloat)0.0, self.bounds.size.height - padY * 2.0);
+    int lit = (int)lroundf(_level * (CGFloat)cols);
+
+    for (int i = 0; i < cols; i++) {
+        CGFloat hue = 280.0 + 125.0 * ((CGFloat)i / (CGFloat)(cols - 1));
+        UIColor *c = nil;
+        if (i < lit && _active) {
+            c = [UIColor colorWithHue:(CGFloat)fmod((double)(hue / 360.0), 1.0)
+                           saturation:0.82
+                           brightness:0.86
+                                alpha:1.0];
+        } else {
+            c = [UIColor colorWithWhite:1.0 alpha:0.08];
+        }
+        CGFloat x = padX + (CGFloat)i * (blockW + gapX);
+        [c setFill];
+        UIRectFill(CGRectMake(x, padY, blockW, blockH));
+    }
+}
+@end
+
 @interface VCamOverlay : NSObject
 + (instancetype)shared;
 - (void)install;
@@ -2047,17 +2305,23 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 @implementation VCamOverlay {
     VCamWindow *_window;
     UIView *_bubble;
+    UIView *_bubbleBadge;
+
     UIView *_card;
-    UILabel *_statusDot;
-    UILabel *_statusText;
-    UILabel *_footer;
-    UILabel *_rotationLabel;
-    UIView *_pcmTrack;
-    UIView *_pcmBar;
-    UIView *_micTrack;
-    UIView *_micBar;
-    float _pcmDisp;
-    float _micDisp;
+    UIView *_header;
+    UIView *_grabber;
+    UIView *_background;
+    UIScrollView *_scroll;
+
+    UIView *_hero;
+    UIView *_heroDot;
+    UILabel *_heroCaption;
+    UILabel *_heroMain;
+    UILabel *_heroDetail;
+    CAShapeLayer *_gaugeTrack;
+    CAShapeLayer *_gaugeProgress;
+    UILabel *_gaugeLabel;
+
     UITextField *_hostField;
     UISwitch *_enableSwitch;
     UISwitch *_mirrorSwitch;
@@ -2065,9 +2329,20 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     UISwitch *_auSwitch;
     UISwitch *_micMuteSwitch;
     UISegmentedControl *_fitSegment;
+    UILabel *_rotationLabel;
+    VCamPixelEQView *_eqView;
+    VCamPixelMeterView *_micMeter;
+    UILabel *_pcmValue;
+    UILabel *_micValue;
+    UILabel *_footer;
+
     NSTimer *_timer;
     NSTimer *_meterTimer;
     BOOL _expanded;
+    BOOL _pulsing;
+    float _pcmDisp;
+    float _micDisp;
+    float _eqPhase;
 }
 
 + (instancetype)shared
@@ -2082,6 +2357,82 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
 {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"vcam_enabled"];
     return v ? [v boolValue] : YES;
+}
+
+- (UILabel *)labelWithText:(NSString *)text font:(UIFont *)font color:(UIColor *)color
+{
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+    l.text = text;
+    l.font = font;
+    l.textColor = color;
+    l.backgroundColor = [UIColor clearColor];
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    l.numberOfLines = 1;
+    return l;
+}
+
+- (UIView *)iconTile:(NSString *)symbol size:(CGFloat)size
+{
+    // 外圈单独放阴影：真实 tile 负责圆角裁切，避免 shadow 被 clipsToBounds 切掉
+    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
+    container.backgroundColor = [UIColor clearColor];
+    container.layer.shadowColor = VCamAccentBlue().CGColor;
+    container.layer.shadowOpacity = 0.45;
+    container.layer.shadowRadius = 7;
+    container.layer.shadowOffset = CGSizeMake(0, 3);
+    container.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:container.bounds
+                                                             cornerRadius:size * 0.30].CGPath;
+
+    UIView *tile = [[UIView alloc] initWithFrame:container.bounds];
+    tile.backgroundColor = [UIColor clearColor];
+    tile.layer.cornerRadius = size * 0.30;
+    tile.clipsToBounds = YES;
+
+    CAGradientLayer *gradient = VCamGradient(@[ VCamCyanColor(), VCamAccentDeep() ],
+                                             CGPointMake(0, 0), CGPointMake(1, 1));
+    gradient.frame = tile.bounds;
+    [tile.layer addSublayer:gradient];
+
+    UIImageView *image = [[UIImageView alloc] initWithImage:VCamSymbolImage(symbol, size * 0.50, [UIColor whiteColor])];
+    image.contentMode = UIViewContentModeScaleAspectFit;
+    image.frame = tile.bounds;
+    image.userInteractionEnabled = NO;
+    [tile addSubview:image];
+    [container addSubview:tile];
+    return container;
+}
+
+- (UIView *)sectionCardWithTitle:(NSString *)title
+                            icon:(NSString *)symbol
+                               x:(CGFloat)x
+                               y:(CGFloat)y
+                           width:(CGFloat)width
+                          height:(CGFloat)height
+{
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(x, y, width, height)];
+    card.backgroundColor = VCamSectionBG();
+    card.layer.cornerRadius = 20;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = VCamHairlineColor().CGColor;
+
+    UIView *tile = [self iconTile:symbol size:24];
+    tile.frame = CGRectMake(14, 7, 24, 24);
+    [card addSubview:tile];
+
+    UILabel *label = [self labelWithText:title
+                                    font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]
+                                   color:VCamTextColor()];
+    label.frame = CGRectMake(46, 5, width - 60, 28);
+    [card addSubview:label];
+    return card;
+}
+
+- (void)addRowSeparator:(UIView *)card y:(CGFloat)y width:(CGFloat)width
+{
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(14, y, width - 28, 0.5)];
+    line.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.055];
+    line.userInteractionEnabled = NO;
+    [card addSubview:line];
 }
 
 - (void)install
@@ -2114,34 +2465,89 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
                                                  selector:@selector(updateMeters)
                                                  userInfo:nil
                                                   repeats:YES];
-
     _timer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                               target:self
                                             selector:@selector(refreshStatus)
                                             userInfo:nil
                                              repeats:YES];
+
+    [self refreshStatus];
+    [self updateMeters];
     NSLog(@"[vcam] 控制面板已显示");
 }
 
+#pragma mark - 悬浮球
+
 - (void)buildBubble
 {
-    CGFloat size = 48;
+    CGFloat size = 62;
     CGFloat x = _window.bounds.size.width - size - 14;
-    CGFloat y = 120;
+    CGFloat y = 118;
     _bubble = [[UIView alloc] initWithFrame:CGRectMake(x, y, size, size)];
-    _bubble.backgroundColor = VCamCard();
+    _bubble.backgroundColor = [UIColor clearColor];
     _bubble.layer.cornerRadius = size / 2.0;
-    _bubble.layer.shadowColor = [UIColor blackColor].CGColor;
-    _bubble.layer.shadowOpacity = 0.18;
-    _bubble.layer.shadowRadius = 8;
-    _bubble.layer.shadowOffset = CGSizeMake(0, 3);
+    _bubble.layer.borderWidth = 1.2;
+    _bubble.layer.borderColor = [VCamAccentBlue() colorWithAlphaComponent:0.62].CGColor;
+    _bubble.layer.shadowColor = VCamAccentDeep().CGColor;
+    _bubble.layer.shadowOpacity = 0.55;
+    _bubble.layer.shadowRadius = 18;
+    _bubble.layer.shadowOffset = CGSizeMake(0, 7);
+    _bubble.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_bubble.bounds].CGPath;
 
-    UILabel *cat = [[UILabel alloc] initWithFrame:_bubble.bounds];
-    cat.text = @"🐱";
-    cat.font = [UIFont systemFontOfSize:22];
-    cat.textAlignment = NSTextAlignmentCenter;
-    cat.userInteractionEnabled = NO;
-    [_bubble addSubview:cat];
+    UIView *bg = [[UIView alloc] initWithFrame:_bubble.bounds];
+    bg.userInteractionEnabled = NO;
+    bg.layer.cornerRadius = size / 2.0;
+    bg.clipsToBounds = YES;
+    CAGradientLayer *bgGradient = VCamGradient(@[ VCamHex(0x14345F, 1.0), VCamHex(0x060D1A, 1.0) ],
+                                               CGPointMake(0, 0), CGPointMake(1, 1));
+    bgGradient.frame = bg.bounds;
+    [bg.layer addSublayer:bgGradient];
+    [_bubble addSubview:bg];
+
+    // 外圈发光弧
+    UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:CGPointMake(size / 2.0, size / 2.0)
+                                                       radius:size / 2.0 - 5.0
+                                                   startAngle:-M_PI_2
+                                                     endAngle:M_PI * 2.0 - M_PI_2
+                                                    clockwise:YES];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.frame = _bubble.bounds;
+    ring.path = arc.CGPath;
+    ring.fillColor = [UIColor clearColor].CGColor;
+    ring.strokeColor = VCamCyanColor().CGColor;
+    ring.lineWidth = 2.0;
+    ring.lineCap = kCALineCapRound;
+    ring.strokeStart = 0.10;
+    ring.strokeEnd = 0.74;
+    ring.shadowColor = VCamCyanColor().CGColor;
+    ring.shadowOpacity = 0.9;
+    ring.shadowRadius = 5;
+    [_bubble.layer addSublayer:ring];
+
+    UIView *core = [[UIView alloc] initWithFrame:CGRectMake((size - 40) / 2.0, (size - 40) / 2.0, 40, 40)];
+    core.backgroundColor = [UIColor clearColor];
+    core.userInteractionEnabled = NO;
+    core.layer.cornerRadius = 20;
+    CAGradientLayer *coreGradient = VCamGradient(@[ VCamCyanColor(), VCamAccentDeep() ],
+                                                 CGPointMake(0, 0), CGPointMake(1, 1));
+    coreGradient.frame = core.bounds;
+    coreGradient.cornerRadius = 20;
+    coreGradient.masksToBounds = YES;
+    [core.layer addSublayer:coreGradient];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:VCamSymbolImage(@"video.fill", 18, [UIColor whiteColor])];
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.frame = core.bounds;
+    icon.userInteractionEnabled = NO;
+    [core addSubview:icon];
+    [_bubble addSubview:core];
+
+    _bubbleBadge = [[UIView alloc] initWithFrame:CGRectMake(size - 17, size - 17, 11, 11)];
+    _bubbleBadge.layer.cornerRadius = 5.5;
+    _bubbleBadge.backgroundColor = VCamWarnColor();
+    _bubbleBadge.layer.borderWidth = 2.0;
+    _bubbleBadge.layer.borderColor = VCamHex(0x070E1D, 1.0).CGColor;
+    _bubbleBadge.userInteractionEnabled = NO;
+    [_bubble addSubview:_bubbleBadge];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleCard)];
     [_bubble addGestureRecognizer:tap];
@@ -2151,198 +2557,478 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     [_window.rootViewController.view addSubview:_bubble];
 }
 
-- (UILabel *)makeLabel:(NSString *)text frame:(CGRect)frame size:(CGFloat)size bold:(BOOL)bold
-{
-    UILabel *l = [[UILabel alloc] initWithFrame:frame];
-    l.text = text;
-    l.textColor = VCamInk();
-    l.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
-    return l;
-}
+#pragma mark - 主面板
 
 - (void)buildCard
 {
-    CGFloat w = 236, h = 512;
-    CGFloat x = _window.bounds.size.width - w - 14;
-    CGFloat y = 120;
+    CGFloat sw = _window.bounds.size.width;
+    CGFloat sh = _window.bounds.size.height;
+    CGFloat w = MIN(368.0, sw - 20.0);
+    CGFloat h = MIN(760.0, sh - 96.0);
+    CGFloat x = (sw - w) / 2.0;
+    CGFloat y = MAX(56.0, (sh - h) / 2.0);
+
     _card = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, h)];
-    _card.backgroundColor = VCamCard();
-    _card.layer.cornerRadius = 18;
-    _card.layer.shadowColor = [UIColor blackColor].CGColor;
-    _card.layer.shadowOpacity = 0.2;
-    _card.layer.shadowRadius = 14;
-    _card.layer.shadowOffset = CGSizeMake(0, 6);
+    _card.backgroundColor = [UIColor clearColor];
+    _card.layer.cornerRadius = 28;
+    _card.layer.borderWidth = 1.0;
+    _card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
+    _card.layer.shadowColor = [VCamAccentDeep() colorWithAlphaComponent:0.55].CGColor;
+    _card.layer.shadowOpacity = 0.42;
+    _card.layer.shadowRadius = 30;
+    _card.layer.shadowOffset = CGSizeMake(0, 12);
+    _card.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_card.bounds cornerRadius:28].CGPath;
     _card.hidden = YES;
 
-    UILabel *title = [self makeLabel:@"虚拟摄像头" frame:CGRectMake(16, 14, 150, 22) size:15 bold:YES];
-    [_card addSubview:title];
+    // 圆角裁切的背景：深海蓝渐变 + 两团环境光
+    _background = [[UIView alloc] initWithFrame:_card.bounds];
+    _background.userInteractionEnabled = NO;
+    _background.layer.cornerRadius = 28;
+    _background.clipsToBounds = YES;
+    CAGradientLayer *bgGradient = VCamGradient(@[ VCamHex(0x122A53, 1.0),
+                                                  VCamHex(0x0A1730, 1.0),
+                                                  VCamHex(0x050A15, 1.0) ],
+                                               CGPointMake(0, 0), CGPointMake(1, 1));
+    bgGradient.frame = _background.bounds;
+    [_background.layer addSublayer:bgGradient];
 
-    UIButton *collapse = [UIButton buttonWithType:UIButtonTypeSystem];
-    collapse.frame = CGRectMake(w - 44, 10, 32, 30);
-    [collapse setTitle:@"—" forState:UIControlStateNormal];
-    [collapse setTitleColor:VCamMuted() forState:UIControlStateNormal];
+    CAGradientLayer *topGlow = VCamRadialGlow(@[ [VCamCyanColor() colorWithAlphaComponent:0.22],
+                                                 [VCamCyanColor() colorWithAlphaComponent:0.0] ],
+                                              CGRectMake(-90, -130, w * 0.98, w * 0.98));
+    [_background.layer addSublayer:topGlow];
+    CAGradientLayer *bottomGlow = VCamRadialGlow(@[ [VCamAccentDeep() colorWithAlphaComponent:0.28],
+                                                    [VCamAccentDeep() colorWithAlphaComponent:0.0] ],
+                                                 CGRectMake(w - w * 0.62, h - w * 0.62, w * 0.9, w * 0.9));
+    [_background.layer addSublayer:bottomGlow];
+    [_card addSubview:_background];
+
+    CGFloat headerH = 58;
+    _header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, headerH)];
+    _header.backgroundColor = [UIColor clearColor];
+    [_card addSubview:_header];
+
+    _grabber = [[UIView alloc] initWithFrame:CGRectMake((w - 40) / 2.0, 8, 40, 4)];
+    _grabber.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+    _grabber.layer.cornerRadius = 2;
+    [_header addSubview:_grabber];
+
+    UIView *titleTile = [self iconTile:@"video.fill" size:34];
+    titleTile.frame = CGRectMake(16, 17, 34, 34);
+    [_header addSubview:titleTile];
+
+    UILabel *title = [self labelWithText:@"虚拟摄像头"
+                                     font:[UIFont systemFontOfSize:16.5 weight:UIFontWeightBold]
+                                    color:VCamTextColor()];
+    title.frame = CGRectMake(60, 12, w - 120, 24);
+    [_header addSubview:title];
+
+    UILabel *subtitle = [self labelWithText:@"DouyinVCam · 直播助手"
+                                        font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium]
+                                       color:VCamSubColor()];
+    subtitle.frame = CGRectMake(60, 34, w - 120, 16);
+    [_header addSubview:subtitle];
+
+    UIButton *collapse = [UIButton buttonWithType:UIButtonTypeCustom];
+    collapse.frame = CGRectMake(w - 44, 15, 32, 32);
+    collapse.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    collapse.layer.cornerRadius = 16;
+    collapse.layer.borderWidth = 1.0;
+    collapse.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.07].CGColor;
+    [collapse setImage:VCamSymbolImage(@"chevron.down", 12, VCamSubColor()) forState:UIControlStateNormal];
     [collapse addTarget:self action:@selector(toggleCard) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:collapse];
+    [_header addSubview:collapse];
 
-    _statusDot = [self makeLabel:@"●" frame:CGRectMake(16, 42, 14, 18) size:12 bold:NO];
-    _statusDot.textColor = VCamMuted();
-    [_card addSubview:_statusDot];
-    _statusText = [self makeLabel:@"未连接" frame:CGRectMake(32, 42, 190, 18) size:12 bold:NO];
-    _statusText.textColor = VCamMuted();
-    [_card addSubview:_statusText];
+    UIView *separator = [[UIView alloc] initWithFrame:CGRectMake(16, headerH - 1.0, w - 32, 0.5)];
+    separator.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    [_header addSubview:separator];
 
-    // 替换画面
-    [_card addSubview:[self makeLabel:@"替换画面" frame:CGRectMake(16, 72, 120, 24) size:13.5 bold:YES]];
-    _enableSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 68, 52, 32)];
-    _enableSwitch.onTintColor = VCamAccent();
-    _enableSwitch.on = [self enabled];
-    [_enableSwitch addTarget:self action:@selector(enableChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_enableSwitch];
+    for (UIView *v in @[ _grabber, titleTile, title, subtitle ]) {
+        v.userInteractionEnabled = YES;
+        [v addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)]];
+    }
 
-    // 镜像
-    [_card addSubview:[self makeLabel:@"左右镜像" frame:CGRectMake(16, 108, 120, 24) size:13.5 bold:YES]];
-    _mirrorSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 104, 52, 32)];
-    _mirrorSwitch.onTintColor = VCamAccent();
-    _mirrorSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_mirror"];
-    [_mirrorSwitch addTarget:self action:@selector(mirrorChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_mirrorSwitch];
+    _scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, headerH, w, _card.bounds.size.height - headerH)];
+    _scroll.backgroundColor = [UIColor clearColor];
+    _scroll.showsVerticalScrollIndicator = NO;
+    _scroll.showsHorizontalScrollIndicator = NO;
+    _scroll.alwaysBounceVertical = YES;
+    _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _scroll.delaysContentTouches = NO;
+    [_card addSubview:_scroll];
 
-    // 画面适配
-    [_fitSegment removeFromSuperview];
-    _fitSegment = [[UISegmentedControl alloc] initWithItems:@[ @"等比", @"填充" ]];
-    _fitSegment.frame = CGRectMake(16, 142, w - 32, 30);
-    _fitSegment.selectedSegmentIndex = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_fill"] ? 1 : 0;
-    _fitSegment.tintColor = VCamAccent();
-    [_fitSegment addTarget:self action:@selector(fitChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_fitSegment];
+    CGFloat cw = w - 28;
+    CGFloat inner = cw - 28;
+    CGFloat cursor = 8;
 
-    // 电脑 IP（可手动修改）
-    [_card addSubview:[self makeLabel:@"电脑 IP" frame:CGRectMake(16, 178, 120, 20) size:12.5 bold:YES]];
+    // ---- 状态卡片 ----
+    _hero = [[UIView alloc] initWithFrame:CGRectMake(14, cursor, cw, 100)];
+    _hero.backgroundColor = [UIColor clearColor];
+    _hero.layer.cornerRadius = 22;
+    _hero.clipsToBounds = YES;
+    _hero.layer.borderWidth = 1.0;
+    _hero.layer.borderColor = [VCamAccentBlue() colorWithAlphaComponent:0.20].CGColor;
+    CAGradientLayer *heroGradient = VCamGradient(@[ VCamHex(0x17396B, 1.0), VCamHex(0x0A1730, 1.0) ],
+                                                CGPointMake(0, 0), CGPointMake(1, 1));
+    heroGradient.frame = _hero.bounds;
+    heroGradient.cornerRadius = 22;
+    heroGradient.masksToBounds = YES;
+    [_hero.layer addSublayer:heroGradient];
+    CAGradientLayer *heroGlow = VCamRadialGlow(@[ [VCamAccentBlue() colorWithAlphaComponent:0.22],
+                                                  [VCamAccentBlue() colorWithAlphaComponent:0.0] ],
+                                               CGRectMake(cw - 135, -35, 165, 165));
+    heroGlow.cornerRadius = 22;
+    heroGlow.masksToBounds = YES;
+    [_hero.layer addSublayer:heroGlow];
+    [_scroll addSubview:_hero];
 
-    _hostField = [[UITextField alloc] initWithFrame:CGRectMake(16, 198, 150, 30)];
+    _heroDot = [[UIView alloc] initWithFrame:CGRectMake(16, 15, 8, 8)];
+    _heroDot.layer.cornerRadius = 4;
+    _heroDot.backgroundColor = VCamWarnColor();
+    [_hero addSubview:_heroDot];
+
+    _heroCaption = [self labelWithText:@"虚拟画面"
+                                  font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold]
+                                 color:VCamAccentBlue()];
+    _heroCaption.frame = CGRectMake(30, 9, 130, 18);
+    [_hero addSubview:_heroCaption];
+
+    _heroMain = [self labelWithText:@"未连接"
+                               font:[UIFont systemFontOfSize:22 weight:UIFontWeightBold]
+                              color:VCamTextColor()];
+    _heroMain.frame = CGRectMake(16, 30, cw - 120, 28);
+    [_hero addSubview:_heroMain];
+
+    _heroDetail = [self labelWithText:@"等待电脑画面"
+                                 font:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
+                                color:VCamSubColor()];
+    _heroDetail.frame = CGRectMake(16, 62, cw - 120, 16);
+    [_hero addSubview:_heroDetail];
+
+    const CGFloat gaugeSize = 80;
+    UIView *gaugeView = [[UIView alloc] initWithFrame:CGRectMake(cw - gaugeSize - 14, 10, gaugeSize, gaugeSize)];
+    gaugeView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.025];
+    gaugeView.layer.cornerRadius = gaugeSize / 2.0;
+    [_hero addSubview:gaugeView];
+
+    UIBezierPath *gaugePath = [UIBezierPath bezierPathWithArcCenter:CGPointMake(gaugeSize / 2.0, gaugeSize / 2.0)
+                                                             radius:gaugeSize / 2.0 - 7.0
+                                                         startAngle:0
+                                                           endAngle:M_PI * 2.0
+                                                          clockwise:YES];
+    _gaugeTrack = [CAShapeLayer layer];
+    _gaugeTrack.frame = gaugeView.bounds;
+    _gaugeTrack.path = gaugePath.CGPath;
+    _gaugeTrack.fillColor = [UIColor clearColor].CGColor;
+    _gaugeTrack.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+    _gaugeTrack.lineWidth = 6;
+    _gaugeTrack.lineCap = kCALineCapRound;
+    [gaugeView.layer addSublayer:_gaugeTrack];
+
+    _gaugeProgress = [CAShapeLayer layer];
+    _gaugeProgress.frame = gaugeView.bounds;
+    _gaugeProgress.path = gaugePath.CGPath;
+    _gaugeProgress.fillColor = [UIColor clearColor].CGColor;
+    _gaugeProgress.strokeColor = VCamAccentBlue().CGColor;
+    _gaugeProgress.lineWidth = 6;
+    _gaugeProgress.lineCap = kCALineCapRound;
+    _gaugeProgress.strokeEnd = 0.04;
+    _gaugeProgress.transform = CATransform3DMakeRotation(-M_PI_2, 0, 0, 1);
+    _gaugeProgress.shadowColor = VCamAccentBlue().CGColor;
+    _gaugeProgress.shadowOpacity = 0.85;
+    _gaugeProgress.shadowRadius = 7;
+    _gaugeProgress.shadowOffset = CGSizeZero;
+    [gaugeView.layer addSublayer:_gaugeProgress];
+
+    _gaugeLabel = [self labelWithText:@"OFF"
+                                 font:[UIFont systemFontOfSize:12 weight:UIFontWeightBold]
+                                color:VCamSubColor()];
+    _gaugeLabel.frame = gaugeView.bounds;
+    _gaugeLabel.textAlignment = NSTextAlignmentCenter;
+    [gaugeView addSubview:_gaugeLabel];
+
+    cursor += 100 + 8;
+
+    // ---- 电脑连接 ----
+    UIView *connectCard = [self sectionCardWithTitle:@"电脑连接" icon:@"wifi"
+                                                  x:14 y:cursor width:cw height:96];
+    [_scroll addSubview:connectCard];
+
+    CGFloat fieldW = inner - 8 - 78;
+    _hostField = [[UITextField alloc] initWithFrame:CGRectMake(14, 34, fieldW, 38)];
     _hostField.text = VCamHost();
-    _hostField.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
-    _hostField.textColor = VCamInk();
-    _hostField.backgroundColor = [UIColor colorWithWhite:0 alpha:0.05];
-    _hostField.layer.cornerRadius = 8;
+    _hostField.font = [UIFont monospacedDigitSystemFontOfSize:14.5 weight:UIFontWeightMedium];
+    _hostField.textColor = VCamTextColor();
+    _hostField.backgroundColor = VCamHex(0x07111F, 0.92);
+    _hostField.layer.cornerRadius = 12;
+    _hostField.layer.borderWidth = 1.0;
+    _hostField.layer.borderColor = VCamHairlineColor().CGColor;
     _hostField.borderStyle = UITextBorderStyleNone;
     _hostField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
     _hostField.returnKeyType = UIReturnKeyDone;
     _hostField.autocorrectionType = UITextAutocorrectionTypeNo;
     _hostField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    _hostField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 30)];
+    _hostField.clearButtonMode = UITextFieldViewModeNever;
+    _hostField.attributedPlaceholder = [[NSAttributedString alloc]
+        initWithString:@"192.168.1.42"
+            attributes:@{ NSForegroundColorAttributeName: VCamHex(0x5C6F8C, 1.0),
+                          NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:14.5 weight:UIFontWeightRegular] }];
+    UIView *leftPad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 38)];
+    _hostField.leftView = leftPad;
     _hostField.leftViewMode = UITextFieldViewModeAlways;
-    [_card addSubview:_hostField];
+    [_hostField addTarget:self action:@selector(connectTapped) forControlEvents:UIControlEventEditingDidEndOnExit];
+    [connectCard addSubview:_hostField];
 
-    UIButton *connectBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    connectBtn.frame = CGRectMake(172, 198, 48, 30);
-    connectBtn.backgroundColor = VCamAccent();
-    connectBtn.layer.cornerRadius = 8;
+    VCamGradientButton *connectBtn = [VCamGradientButton vcamButtonWithColors:@[ VCamCyanColor(), VCamAccentDeep() ]];
+    connectBtn.frame = CGRectMake(14 + fieldW + 8, 34, 78, 38);
+    connectBtn.vcamCornerRadius = 12;
+    connectBtn.layer.shadowColor = VCamAccentBlue().CGColor;
+    connectBtn.layer.shadowOpacity = 0.35;
+    connectBtn.layer.shadowRadius = 10;
+    connectBtn.layer.shadowOffset = CGSizeMake(0, 5);
     [connectBtn setTitle:@"连接" forState:UIControlStateNormal];
-    [connectBtn setTitleColor:VCamInk() forState:UIControlStateNormal];
-    connectBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    [connectBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    connectBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [connectBtn addTarget:self action:@selector(connectTapped) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:connectBtn];
+    [connectCard addSubview:connectBtn];
 
-    // 声音内录
-    // 画面旋转（每次 90°）
-    [_card addSubview:[self makeLabel:@"画面旋转" frame:CGRectMake(16, 232, 84, 24) size:13.5 bold:YES]];
+    UILabel *hostHint = [self labelWithText:@"修改 IP 后点连接，会立即重连"
+                                       font:[UIFont systemFontOfSize:10 weight:UIFontWeightRegular]
+                                      color:VCamSubColor()];
+    hostHint.frame = CGRectMake(16, 76, cw - 32, 14);
+    [connectCard addSubview:hostHint];
 
-    UIButton *rotL = [UIButton buttonWithType:UIButtonTypeSystem];
-    rotL.frame = CGRectMake(104, 232, 56, 26);
-    rotL.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
-    rotL.layer.cornerRadius = 7;
-    [rotL setTitle:@"↺ 90°" forState:UIControlStateNormal];
-    [rotL setTitleColor:VCamInk() forState:UIControlStateNormal];
-    rotL.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [rotL addTarget:self action:@selector(rotateLeft) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:rotL];
+    cursor += 96 + 8;
 
-    UIButton *rotR = [UIButton buttonWithType:UIButtonTypeSystem];
-    rotR.frame = CGRectMake(164, 232, 56, 26);
-    rotR.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
-    rotR.layer.cornerRadius = 7;
-    [rotR setTitle:@"↻ 90°" forState:UIControlStateNormal];
-    [rotR setTitleColor:VCamInk() forState:UIControlStateNormal];
-    rotR.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [rotR addTarget:self action:@selector(rotateRight) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:rotR];
+    // ---- 画面 ----
+    UIView *videoCard = [self sectionCardWithTitle:@"画面" icon:@"video.fill"
+                                                x:14 y:cursor width:cw height:190];
+    [_scroll addSubview:videoCard];
 
-    _rotationLabel = [self makeLabel:@"" frame:CGRectMake(16, 258, 120, 16) size:11 bold:NO];
-    _rotationLabel.textColor = VCamMuted();
-    [_card addSubview:_rotationLabel];
+    UILabel *enableTitle = [self labelWithText:@"替换画面"
+                                          font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                         color:VCamTextColor()];
+    enableTitle.frame = CGRectMake(14, 34, 160, 38);
+    [videoCard addSubview:enableTitle];
+    _enableSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cw - 14 - 51, 37.5, 51, 31)];
+    _enableSwitch.onTintColor = VCamAccentBlue();
+    _enableSwitch.on = [self enabled];
+    [_enableSwitch addTarget:self action:@selector(enableChanged:) forControlEvents:UIControlEventValueChanged];
+    [videoCard addSubview:_enableSwitch];
+
+    [self addRowSeparator:videoCard y:72 width:cw];
+
+    UILabel *mirrorTitle = [self labelWithText:@"左右镜像"
+                                          font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                         color:VCamTextColor()];
+    mirrorTitle.frame = CGRectMake(14, 72, 160, 38);
+    [videoCard addSubview:mirrorTitle];
+    _mirrorSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cw - 14 - 51, 75.5, 51, 31)];
+    _mirrorSwitch.onTintColor = VCamAccentBlue();
+    _mirrorSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_mirror"];
+    [_mirrorSwitch addTarget:self action:@selector(mirrorChanged:) forControlEvents:UIControlEventValueChanged];
+    [videoCard addSubview:_mirrorSwitch];
+
+    [self addRowSeparator:videoCard y:110 width:cw];
+
+    UILabel *fitTitle = [self labelWithText:@"画面适配"
+                                       font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                      color:VCamTextColor()];
+    fitTitle.frame = CGRectMake(14, 110, 140, 38);
+    [videoCard addSubview:fitTitle];
+
+    _fitSegment = [[UISegmentedControl alloc] initWithItems:@[ @"等比", @"填充" ]];
+    _fitSegment.frame = CGRectMake(cw - 14 - 142, 115, 142, 28);
+    _fitSegment.selectedSegmentIndex = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_fill"] ? 1 : 0;
+    _fitSegment.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    _fitSegment.selectedSegmentTintColor = VCamAccentBlue();
+    _fitSegment.layer.cornerRadius = 8;
+    _fitSegment.layer.masksToBounds = YES;
+    [_fitSegment setTitleTextAttributes:@{ NSForegroundColorAttributeName: VCamSubColor(),
+                                           NSFontAttributeName: [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium] }
+                               forState:UIControlStateNormal];
+    [_fitSegment setTitleTextAttributes:@{ NSForegroundColorAttributeName: [UIColor whiteColor],
+                                           NSFontAttributeName: [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold] }
+                               forState:UIControlStateSelected];
+    [_fitSegment addTarget:self action:@selector(fitChanged:) forControlEvents:UIControlEventValueChanged];
+    [videoCard addSubview:_fitSegment];
+
+    [self addRowSeparator:videoCard y:148 width:cw];
+
+    UILabel *rotateTitle = [self labelWithText:@"画面旋转"
+                                          font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                         color:VCamTextColor()];
+    rotateTitle.frame = CGRectMake(14, 148, 80, 38);
+    [videoCard addSubview:rotateTitle];
+
+    _rotationLabel = [self labelWithText:@"" font:[UIFont systemFontOfSize:11 weight:UIFontWeightMedium] color:VCamSubColor()];
+    _rotationLabel.frame = CGRectMake(92, 148, 88, 38);
+    [videoCard addSubview:_rotationLabel];
     [self updateRotationLabel];
 
-    [_card addSubview:[self makeLabel:@"声音内录" frame:CGRectMake(16, 280, 120, 24) size:13.5 bold:YES]];
-    _audioSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 276, 52, 32)];
-    _audioSwitch.onTintColor = VCamAccent();
+    for (NSInteger i = 0; i < 2; i++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.frame = CGRectMake(cw - 14 - 78 + i * 42, 152, 36, 30);
+        btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+        btn.layer.cornerRadius = 9;
+        btn.layer.borderWidth = 1.0;
+        btn.layer.borderColor = VCamHairlineColor().CGColor;
+        [btn setImage:VCamSymbolImage(i == 0 ? @"arrow.counterclockwise" : @"arrow.clockwise", 14, VCamAccentBlue())
+            forState:UIControlStateNormal];
+        [btn addTarget:self
+                action:(i == 0 ? @selector(rotateLeft) : @selector(rotateRight))
+      forControlEvents:UIControlEventTouchUpInside];
+        [videoCard addSubview:btn];
+    }
+
+    cursor += 190 + 8;
+
+    // ---- 声音 ----
+    UIView *audioCard = [self sectionCardWithTitle:@"声音" icon:@"waveform"
+                                                 x:14 y:cursor width:cw height:360];
+    [_scroll addSubview:audioCard];
+
+    UILabel *audioTitle = [self labelWithText:@"声音内录"
+                                         font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                        color:VCamTextColor()];
+    audioTitle.frame = CGRectMake(14, 34, 160, 38);
+    [audioCard addSubview:audioTitle];
+    _audioSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cw - 14 - 51, 37.5, 51, 31)];
+    _audioSwitch.onTintColor = VCamAccentBlue();
     _audioSwitch.on = [[VCamAudio shared] isEnabled];
     [_audioSwitch addTarget:self action:@selector(audioChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_audioSwitch];
+    [audioCard addSubview:_audioSwitch];
 
-    // 静音麦克风（内录时用电脑声音顶替麦克风）
-    [_card addSubview:[self makeLabel:@"静音麦克风" frame:CGRectMake(16, 318, 120, 24) size:13.5 bold:YES]];
-    _micMuteSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 314, 52, 32)];
-    _micMuteSwitch.onTintColor = VCamAccent();
+    [self addRowSeparator:audioCard y:72 width:cw];
+
+    UILabel *micTitle = [self labelWithText:@"静音麦克风"
+                                       font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                      color:VCamTextColor()];
+    micTitle.frame = CGRectMake(14, 72, 160, 38);
+    [audioCard addSubview:micTitle];
+    _micMuteSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cw - 14 - 51, 75.5, 51, 31)];
+    _micMuteSwitch.onTintColor = VCamAccentBlue();
     _micMuteSwitch.on = [[VCamAudio shared] micMuteEnabled];
     [_micMuteSwitch addTarget:self action:@selector(micMuteChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_micMuteSwitch];
+    [audioCard addSubview:_micMuteSwitch];
 
-    // 底层实验开关（危险：开启后重启 App 才会生效）
-    [_card addSubview:[self makeLabel:@"底层实验" frame:CGRectMake(16, 356, 120, 24) size:13.5 bold:YES]];
-    _auSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(w - 68, 352, 52, 32)];
-    _auSwitch.onTintColor = [UIColor colorWithRed:0.90 green:0.45 blue:0.35 alpha:1.0];
+    [self addRowSeparator:audioCard y:110 width:cw];
+
+    UILabel *auTitle = [self labelWithText:@"底层实验"
+                                      font:[UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold]
+                                     color:VCamTextColor()];
+    auTitle.frame = CGRectMake(14, 110, 90, 38);
+    [audioCard addSubview:auTitle];
+    UILabel *auTag = [self labelWithText:@"重启后生效"
+                                    font:[UIFont systemFontOfSize:10 weight:UIFontWeightMedium]
+                                   color:VCamWarnColor()];
+    auTag.frame = CGRectMake(100, 110, 100, 38);
+    [audioCard addSubview:auTag];
+    _auSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(cw - 14 - 51, 113.5, 51, 31)];
+    _auSwitch.onTintColor = VCamWarnColor();
     _auSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"vcam_au_hook"];
     [_auSwitch addTarget:self action:@selector(auHookChanged:) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_auSwitch];
+    [audioCard addSubview:_auSwitch];
 
-    // 实时电平：电脑音频 / 麦克风
-    [_card addSubview:[self makeLabel:@"🔊" frame:CGRectMake(16, 390, 24, 20) size:14 bold:NO]];
-    _pcmTrack = [[UIView alloc] initWithFrame:CGRectMake(44, 394, 176, 12)];
-    _pcmTrack.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
-    _pcmTrack.layer.cornerRadius = 6;
-    _pcmTrack.clipsToBounds = YES;
-    [_card addSubview:_pcmTrack];
-    _pcmBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 12)];
-    _pcmBar.backgroundColor = VCamAccent();
-    [_pcmTrack addSubview:_pcmBar];
+    // 像素格音频可视化
+    [self addRowSeparator:audioCard y:150 width:cw];
 
-    [_card addSubview:[self makeLabel:@"🎤" frame:CGRectMake(16, 414, 24, 20) size:14 bold:NO]];
-    _micTrack = [[UIView alloc] initWithFrame:CGRectMake(44, 418, 176, 12)];
-    _micTrack.backgroundColor = [UIColor colorWithWhite:0 alpha:0.08];
-    _micTrack.layer.cornerRadius = 6;
-    _micTrack.clipsToBounds = YES;
-    [_card addSubview:_micTrack];
-    _micBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 12)];
-    _micBar.backgroundColor = [UIColor colorWithRed:0.45 green:0.62 blue:0.42 alpha:1.0];
-    [_micTrack addSubview:_micBar];
+    UILabel *pcmLabel = [self labelWithText:@"电脑音频"
+                                       font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium]
+                                      color:VCamSubColor()];
+    pcmLabel.frame = CGRectMake(14, 154, 90, 20);
+    [audioCard addSubview:pcmLabel];
+    _pcmValue = [self labelWithText:@"0%" font:[UIFont systemFontOfSize:10 weight:UIFontWeightMedium] color:VCamSubColor()];
+    _pcmValue.frame = CGRectMake(cw - 14 - 40, 154, 40, 20);
+    _pcmValue.textAlignment = NSTextAlignmentRight;
+    [audioCard addSubview:_pcmValue];
 
-    _footer = [self makeLabel:@"" frame:CGRectMake(16, 446, w - 32, 18) size:11 bold:NO];
-    _footer.textColor = VCamMuted();
-    [_card addSubview:_footer];
+    _eqView = [[VCamPixelEQView alloc] initWithFrame:CGRectMake(14, 180, cw - 28, 136)];
+    [audioCard addSubview:_eqView];
 
-    UIButton *audioBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    audioBtn.frame = CGRectMake(16, 470, w - 32, 30);
-    audioBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.06];
-    audioBtn.layer.cornerRadius = 8;
-    [audioBtn setTitle:@"查看音频路径诊断" forState:UIControlStateNormal];
-    [audioBtn setTitleColor:VCamInk() forState:UIControlStateNormal];
-    audioBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [audioBtn addTarget:self action:@selector(showAudioReport) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:audioBtn];
+    [self addRowSeparator:audioCard y:322 width:cw];
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-    [title addGestureRecognizer:pan];
-    title.userInteractionEnabled = YES;
+    UILabel *micLabel = [self labelWithText:@"麦克风"
+                                       font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium]
+                                      color:VCamSubColor()];
+    micLabel.frame = CGRectMake(14, 326, 70, 20);
+    [audioCard addSubview:micLabel];
+    _micMeter = [[VCamPixelMeterView alloc] initWithFrame:CGRectMake(88, 330, inner - 72 - 42, 16)];
+    [audioCard addSubview:_micMeter];
+    _micValue = [self labelWithText:@"0%" font:[UIFont systemFontOfSize:10 weight:UIFontWeightMedium] color:VCamSubColor()];
+    _micValue.frame = CGRectMake(cw - 14 - 32, 326, 32, 20);
+    _micValue.textAlignment = NSTextAlignmentRight;
+    [audioCard addSubview:_micValue];
 
+    cursor += 360 + 8;
+
+    // ---- 底部状态 ----
+    _footer = [self labelWithText:@"" font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium] color:VCamSubColor()];
+    _footer.frame = CGRectMake(18, cursor, cw, 14);
+    [_scroll addSubview:_footer];
+    cursor += 14 + 6;
+
+    UIButton *diagBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    diagBtn.frame = CGRectMake(14, cursor, cw, 40);
+    diagBtn.backgroundColor = VCamHex(0x0F2547, 0.88);
+    diagBtn.layer.cornerRadius = 14;
+    diagBtn.layer.borderWidth = 1.0;
+    diagBtn.layer.borderColor = [VCamAccentBlue() colorWithAlphaComponent:0.28].CGColor;
+    [diagBtn setTitle:@"查看音频路径诊断" forState:UIControlStateNormal];
+    [diagBtn setTitleColor:VCamAccentBlue() forState:UIControlStateNormal];
+    diagBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    diagBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    diagBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 44, 0, 0);
+    [diagBtn addTarget:self action:@selector(showAudioReport) forControlEvents:UIControlEventTouchUpInside];
+
+    UIImageView *diagIcon = [[UIImageView alloc] initWithImage:VCamSymbolImage(@"waveform.path.ecg", 16, VCamAccentBlue())];
+    diagIcon.frame = CGRectMake(16, 12, 18, 18);
+    diagIcon.contentMode = UIViewContentModeScaleAspectFit;
+    diagIcon.userInteractionEnabled = NO;
+    [diagBtn addSubview:diagIcon];
+
+    UIImageView *chevron = [[UIImageView alloc] initWithImage:VCamSymbolImage(@"chevron.right", 11, VCamSubColor())];
+    chevron.frame = CGRectMake(cw - 30, 14, 12, 14);
+    chevron.contentMode = UIViewContentModeScaleAspectFit;
+    chevron.userInteractionEnabled = NO;
+    [diagBtn addSubview:chevron];
+
+    [_scroll addSubview:diagBtn];
+    cursor += 40;
+
+    _scroll.contentSize = CGSizeMake(w, cursor + 12);
     [_window.rootViewController.view addSubview:_card];
 }
 
 - (void)toggleCard
 {
     _expanded = !_expanded;
-    _card.hidden = !_expanded;
-    _bubble.hidden = _expanded;
+    if (_expanded) {
+        _card.hidden = NO;
+        _card.alpha = 0.0;
+        _card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        [UIView animateWithDuration:0.24
+                              delay:0
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            self->_card.alpha = 1.0;
+            self->_card.transform = CGAffineTransformIdentity;
+            self->_bubble.hidden = YES;
+        } completion:nil];
+    } else {
+        [UIView animateWithDuration:0.18
+                              delay:0
+                            options:UIViewAnimationOptionCurveEaseIn
+                         animations:^{
+            self->_card.alpha = 0.0;
+            self->_card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        } completion:^(BOOL finished) {
+            self->_card.hidden = YES;
+            self->_card.transform = CGAffineTransformIdentity;
+            self->_bubble.hidden = NO;
+        }];
+    }
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [haptic impactOccurred];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan
@@ -2353,10 +3039,13 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     f.origin.x += delta.x;
     f.origin.y += delta.y;
     f.origin.x = MAX(4, MIN(f.origin.x, _window.bounds.size.width - f.size.width - 4));
-    f.origin.y = MAX(60, MIN(f.origin.y, _window.bounds.size.height - f.size.height - 40));
+    CGFloat maxY = _window.bounds.size.height - f.size.height - 40;
+    f.origin.y = MAX(60, MIN(f.origin.y, MAX(60, maxY)));
     target.frame = f;
     [pan setTranslation:CGPointZero inView:_window];
 }
+
+#pragma mark - 控件回调（保持原有逻辑）
 
 - (void)enableChanged:(UISwitch *)s
 {
@@ -2393,6 +3082,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     [_hostField resignFirstResponder];
     [[VCamClient shared] restart];
     [[VCamAudio shared] restart];
+    [self refreshStatus];
     NSLog(@"[vcam] 电脑 IP 改为 %@，正在重连", ip);
 }
 
@@ -2420,37 +3110,6 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
             });
         }
     });
-}
-
-- (void)dismissReport
-{
-    UIViewController *root = _window.rootViewController;
-    [root dismissViewControllerAnimated:YES completion:nil];
-}
-
-// 电平条动画：上升快、下降慢，像真实音频表
-- (void)updateMeters
-{
-    if (!_pcmBar || !_micBar) return;
-
-    float pcm = gLevelPCM;
-    float mic = gLevelMic;
-
-    _pcmDisp = pcm > _pcmDisp ? pcm : _pcmDisp * 0.82f;
-    _micDisp = mic > _micDisp ? mic : _micDisp * 0.82f;
-
-    CGFloat maxW = _pcmTrack.bounds.size.width;
-    CGFloat pcmW = maxW * MIN(1.0, sqrtf(_pcmDisp) * 1.35f);
-    CGFloat micW = maxW * MIN(1.0, sqrtf(_micDisp) * 1.35f);
-
-    _pcmBar.frame = CGRectMake(0, 0, pcmW, 12);
-    _micBar.frame = CGRectMake(0, 0, micW, 12);
-
-    // 底层开关没开时，麦克风电平读不到
-    BOOL hookOn = _auSwitch ? _auSwitch.isOn : NO;
-    _micBar.backgroundColor = hookOn
-        ? [UIColor colorWithRed:0.45 green:0.62 blue:0.42 alpha:1.0]
-        : [UIColor colorWithWhite:0.6 alpha:0.5];
 }
 
 - (void)audioChanged:(UISwitch *)s
@@ -2503,23 +3162,77 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     if (!_rotationLabel) return;
     NSInteger r = [self rotation];
     _rotationLabel.text = r == 0
-        ? @"当前 0°（未旋转）"
+        ? @"当前 0°"
         : [NSString stringWithFormat:@"当前 %ld°", (long)r];
+}
+
+#pragma mark - 电平与状态刷新
+
+// 像素均衡器动画：按电脑音频电平驱动，麦克风用像素格电平条。
+- (void)updateMeters
+{
+    if (!_eqView || !_micMeter) return;
+
+    float pcm = gLevelPCM;
+    float mic = gLevelMic;
+
+    _pcmDisp = pcm > _pcmDisp ? pcm : _pcmDisp * 0.82f;
+    _micDisp = mic > _micDisp ? mic : _micDisp * 0.82f;
+
+    float pcmLvl = MIN(1.0f, sqrtf(_pcmDisp) * 1.35f);
+    float micLvl = MIN(1.0f, sqrtf(_micDisp) * 1.35f);
+
+    _pcmValue.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(pcmLvl * 100.0f)];
+    _micValue.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(micLvl * 100.0f)];
+
+    [_eqView updateLevel:pcmLvl phase:_eqPhase];
+    _eqPhase += 0.16f;
+
+    // 底层开关没开时，麦克风电平读不到
+    BOOL hookOn = _auSwitch ? _auSwitch.isOn : NO;
+    [_micMeter updateLevel:micLvl active:hookOn];
+    _micValue.textColor = hookOn ? VCamGreenColor() : VCamSubColor();
 }
 
 - (void)refreshStatus
 {
-    if (!_statusText) return;
+    if (!_heroMain) return;
+
     VCamClient *c = [VCamClient shared];
-    BOOL connected = c.latestAt > 0 &&
-        ([NSDate timeIntervalSinceReferenceDate] - c.latestAt) < kStaleSeconds;
-    _statusDot.textColor = connected ? [UIColor colorWithRed:0.55 green:0.66 blue:0.44 alpha:1.0] : VCamMuted();
+    NSTimeInterval age = c.latestAt ? ([NSDate timeIntervalSinceReferenceDate] - c.latestAt) : -1;
+    BOOL connected = age >= 0 && age < kStaleSeconds;
+
+    _heroMain.text = connected ? @"已连接" : @"未连接";
     if (connected) {
-        _statusText.text = @"已连接电脑";
+        _heroDetail.text = [NSString stringWithFormat:@"延迟 %.1fs · 已收 %lu 帧",
+                            age, (unsigned long)c.frameCount];
     } else {
         NSString *why = c.lastReason;
-        _statusText.text = why.length ? [NSString stringWithFormat:@"未连接 · %@", why] : @"未连接";
+        _heroDetail.text = why.length ? why : @"等待电脑画面";
     }
+
+    _heroDot.backgroundColor = connected ? VCamGreenColor() : VCamWarnColor();
+    _bubbleBadge.backgroundColor = connected ? VCamGreenColor() : VCamWarnColor();
+    _gaugeLabel.text = connected ? @"LIVE" : @"OFF";
+    _gaugeLabel.textColor = connected ? VCamTextColor() : VCamSubColor();
+    _gaugeProgress.strokeColor = (connected ? VCamAccentBlue() : VCamSubColor()).CGColor;
+    _gaugeProgress.strokeEnd = connected ? 0.72 : 0.04;
+
+    if (connected && !_pulsing) {
+        _pulsing = YES;
+        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        pulse.fromValue = @0.55;
+        pulse.toValue = @1.0;
+        pulse.duration = 1.1;
+        pulse.autoreverses = YES;
+        pulse.repeatCount = HUGE_VALF;
+        [_gaugeProgress addAnimation:pulse forKey:@"vcam.gaugePulse"];
+    } else if (!connected && _pulsing) {
+        _pulsing = NO;
+        [_gaugeProgress removeAnimationForKey:@"vcam.gaugePulse"];
+        _gaugeProgress.opacity = 1.0;
+    }
+
     VCamAudio *audio = [VCamAudio shared];
     NSString *audioDesc;
     if (!audio.isEnabled) {
@@ -2533,10 +3246,7 @@ static UIColor *VCamMuted(void)  { return [UIColor colorWithRed:0.64 green:0.58 
     if (audio.isEnabled && audio.micMuteEnabled) {
         muteDesc = [NSString stringWithFormat:@" · 静音:%@", audio.muteMode ?: @"未知"];
     }
-    _footer.text = [NSString stringWithFormat:@"%lu 帧 · 延迟 %.1fs · 音频 %@%@",
-                    (unsigned long)c.frameCount,
-                    c.latestAt ? ([NSDate timeIntervalSinceReferenceDate] - c.latestAt) : 0.0,
-                    audioDesc, muteDesc];
+    _footer.text = [NSString stringWithFormat:@"音频 %@%@", audioDesc, muteDesc];
 }
 
 @end

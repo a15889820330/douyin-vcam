@@ -9,7 +9,7 @@ include $(THEOS)/makefiles/common.mk
 LIBRARY_NAME = DouyinVCam
 DouyinVCam_FILES = VCam.m Watchdog.m
 DouyinVCam_CFLAGS = -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations
-DouyinVCam_FRAMEWORKS = Foundation UIKit AVFoundation CoreImage CoreMedia CoreVideo ImageIO
+DouyinVCam_FRAMEWORKS = Foundation UIKit AVFoundation CoreImage CoreMedia CoreVideo ImageIO AudioToolbox QuartzCore CoreGraphics
 DouyinVCam_LIBRARIES =
 
 include $(THEOS_MAKE_PATH)/library.mk
